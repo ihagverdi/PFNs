@@ -316,15 +316,21 @@ class BarDistribution(nn.Module):
     def sample(self, logits: torch.Tensor, t: float = 1.0) -> torch.Tensor:
         """Samples values from the distribution.
 
-        Temperature t.
+        Temperature t. One sample per distribution, i.e. the result has shape
+        logits.shape[:-1] (any number of batch dimensions, including none).
         """
-        p_cdf = torch.rand(*logits.shape[:-1])
-        return torch.tensor(
+        # FIX: the original indexed logits[i, :] and enumerated p_cdf.tolist(), which
+        # only works for 2-D logits (TypeError for 1-D and for >= 3-D logits). Flatten
+        # the batch dimensions instead; for 2-D logits this draws the same random
+        # numbers and returns the same values as before.
+        flat_logits = logits.reshape(-1, logits.shape[-1])
+        p_cdf = torch.rand(flat_logits.shape[0])
+        return torch.stack(
             [
-                self.icdf(logits=logits[i, :] / t, left_prob=p)
+                self.icdf(logits=flat_logits[i, :] / t, left_prob=p)
                 for i, p in enumerate(p_cdf.tolist())
             ],
-        )
+        ).reshape(logits.shape[:-1])
 
     def quantile(
         self,
@@ -610,7 +616,9 @@ class FullSupportBarDistribution(BarDistribution):
 
     def pdf(self, logits: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
         """Probability density function at y."""
-        return torch.exp(self.forward(logits, y))
+        # FIX: forward returns the negative log density, so the density is
+        # exp(-forward). (The original returned exp(+forward) = 1 / density.)
+        return torch.exp(-self.forward(logits, y))
 
     @override
     def mean(self, logits: torch.Tensor) -> torch.Tensor:
@@ -651,7 +659,9 @@ class FullSupportBarDistribution(BarDistribution):
             + (side_normals[1].mean + self.borders[-2]).square()
         )
         p = torch.softmax(logits, -1)
-        return p @ bucket_mean_of_square
+        # FIX: cast like `mean` does; the original crashed for float64 logits (float32
+        # borders). No-op for float32 logits.
+        return p @ bucket_mean_of_square.to(device=p.device, dtype=p.dtype)
 
     @override
     def pi(
@@ -772,31 +782,156 @@ class FullSupportBarDistribution(BarDistribution):
             (best_f - self.borders[-2]).clamp(min=0.0),
         )  # evaluation_points x batch
 
+        # FIX (right tail): Y = borders[-2] + Z, Z ~ HalfNormal(scale).
+        # With c = max(f - borders[-2], 0),
+        # E[(Y - f)^+] = E[(Z - c)^+] + max(borders[-2] - f, 0).
+        # The original dropped the second term, i.e. it was wrong whenever
+        # f < borders[-2].
         bucket_contributions[..., -1] = self.ei_for_halfnormal(
             side_normals[1].scale,
             position_in_side_normals[1],
+        ) + (self.borders[-2] - best_f).clamp(min=0.0)
+
+        # FIX (left tail): Y = borders[1] - Z. With c = max(borders[1] - f, 0),
+        # E[(Y - f)^+] = E[(c - Z)^+] = c - E[Z] + E[(Z - c)^+].
+        # The original returned E[Z] - E[(Z - c)^+] = E[min(Z, c)], wrong whenever
+        # f < borders[1].
+        bucket_contributions[..., 0] = (
+            position_in_side_normals[0]
+            - self.ei_for_halfnormal(
+                side_normals[0].scale,
+                torch.zeros_like(position_in_side_normals[0]),
+            )
+            + self.ei_for_halfnormal(side_normals[0].scale, position_in_side_normals[0])
         )
 
-        bucket_contributions[..., 0] = self.ei_for_halfnormal(
-            side_normals[0].scale,
-            torch.zeros_like(position_in_side_normals[0]),
-        ) - self.ei_for_halfnormal(side_normals[0].scale, position_in_side_normals[0])
-
         p = torch.softmax(logits, -1)
-        return torch.einsum("...b,...b->...", p, bucket_contributions)
+        # FIX: cast to the dtype of p; the original crashed for float64 logits.
+        # No-op for float32.
+        return torch.einsum("...b,...b->...", p, bucket_contributions.to(p.dtype))
 
+    @override
     def cdf(self, logits: torch.Tensor, ys: torch.Tensor) -> torch.Tensor:
-        """Cumulative distribution function.
+        """Cumulative distribution function, consistent with `forward`.
+
+        Inner buckets are handled as in BarDistribution.cdf; the outer buckets use their
+        half-normal tails: P(Y <= y) = p_0 * (1 - F(borders[1] - y)) for y <= borders[1]
+        and P(Y <= y) = P(Y <= borders[-2]) + p_last * F(y - borders[-2]) for
+        y > borders[-2], with F the half-normal CDF.
 
         Args:
             logits: The logits of the model.
-            ys: The ys to compute the cdf for.
-
-        Warning: The cdf is wrong in the border buckets and thus we raise a NotImplementedError there.
+            ys: The ys to compute the cdf for, shape (*logits.shape[:-1], n_ys) or
+                (n_ys,).
         """
-        if (ys < self.borders[1]).any() or (ys > self.borders[-2]).any():
-            raise NotImplementedError("We cannot compute the cdf for bordert buckets.")
-        return self.cdf(logits, ys)
+        # FIX: the original called itself (infinite recursion) for inner ys and raised
+        # NotImplementedError for ys in the outer buckets.
+        if len(ys.shape) < len(logits.shape) and len(ys.shape) == 1:
+            # same broadcasting as BarDistribution.cdf
+            ys = ys.repeat(logits.shape[:-1] + (1,))
+        inner = super().cdf(logits, ys)
+        probs = torch.softmax(logits, dim=-1)
+        side_normals = (
+            self.halfnormal_with_p_weight_before(self.bucket_widths[0]),
+            self.halfnormal_with_p_weight_before(self.bucket_widths[-1]),
+        )
+        prob_before_last = torch.cumsum(probs, dim=-1)[..., -2:-1]
+        left = probs[..., :1] * (
+            1.0 - side_normals[0].cdf((self.borders[1] - ys).clamp(min=0.0))
+        )
+        right = prob_before_last + probs[..., -1:] * side_normals[1].cdf(
+            (ys - self.borders[-2]).clamp(min=0.0)
+        )
+        out = torch.where(
+            ys <= self.borders[1],
+            left,
+            torch.where(ys > self.borders[-2], right, inner),
+        )
+        # The limits are exact; the tail formula alone gives e.g. 0.9999998 at +inf
+        # (float32 cumsum error). Finite ys are left as they are: the right tail
+        # extends beyond borders[-1].
+        out = torch.where(torch.isposinf(ys), torch.ones_like(out), out)
+        out = torch.where(torch.isneginf(ys), torch.zeros_like(out), out)
+        return out.clip(0.0, 1.0)
+
+    @override
+    def icdf(self, left_prob: float, logits: torch.Tensor | None) -> torch.Tensor:
+        """Quantile function, consistent with `forward`.
+
+        Inner buckets are interpolated linearly as in BarDistribution.icdf. The outer
+        buckets are inverted through their half-normal tails (left: y = borders[1] - Z,
+        right: y = borders[-2] + Z). left_prob <= 0 gives -inf and left_prob >= 1 gives
+        +inf (the support is the real line).
+        `quantile`, `median`, `ucb` and `sample` call this method.
+        """
+        # FIX: the inherited icdf interpolated linearly inside the outer buckets, i.e.
+        # it ignored the half-normal tails (wrong whenever left_prob < p_0 or
+        # left_prob > 1 - p_last).
+        inner = super().icdf(left_prob=left_prob, logits=logits)
+        if logits is None and self.probabilities is not None:
+            probs = self.probabilities
+        else:
+            probs = logits.softmax(-1)
+        cumprobs = torch.cumsum(probs, -1)
+        lp = torch.as_tensor(left_prob, dtype=probs.dtype, device=probs.device)
+        side_normals = (
+            self.halfnormal_with_p_weight_before(self.bucket_widths[0]),
+            self.halfnormal_with_p_weight_before(self.bucket_widths[-1]),
+        )
+        # same bucket choice as the searchsorted in BarDistribution.icdf
+        # (idx == 0 / idx == num_bars - 1)
+        in_left = lp <= cumprobs[..., 0]
+        in_right = lp > cumprobs[..., -2]
+        # HalfNormal(s).icdf(u) = s * sqrt(2) * erfinv(u) = -s * ndtri((1 - u) / 2)
+        rest_left = (lp / probs[..., 0]).clamp(0.0, 1.0)  # = P(Y <= y | left bucket)
+        # y = borders[1] - HalfNormal.icdf(1 - rest_left)
+        #   = borders[1] + s * ndtri(rest_left / 2)
+        # (ndtri form: no cancellation in 1 - rest_left for small rest_left)
+        left = self.borders[1] + side_normals[0].scale * torch.special.ndtri(
+            rest_left / 2.0
+        )
+        # right tail via the upper-tail probability 1 - left_prob (no float32 cumsum
+        # error): P(Y > y | right bucket) = (1 - left_prob) / p_last,
+        # y = borders[-2] - s * ndtri(that / 2)
+        up = torch.as_tensor(1.0 - left_prob, dtype=probs.dtype, device=probs.device)
+        rest_right = (up / probs[..., -1]).clamp(0.0, 1.0)
+        right = self.borders[-2] - side_normals[1].scale * torch.special.ndtri(
+            rest_right / 2.0
+        )
+        out = torch.where(in_left, left, torch.where(in_right, right, inner))
+        # Check the limits on the unrounded left_prob (Python float or the caller's
+        # dtype), not on lp: in float32, 1 - 1e-8 rounds to 1, which gave +inf.
+        is_zero = torch.as_tensor(left_prob <= 0.0, device=out.device)
+        is_one = torch.as_tensor(left_prob >= 1.0, device=out.device)
+        out = torch.where(is_zero, torch.full_like(out, -torch.inf), out)
+        out = torch.where(is_one, torch.full_like(out, torch.inf), out)
+        return out
+
+    @override
+    def mode(self, logits: torch.Tensor) -> torch.Tensor:
+        """Mode, consistent with `forward`. The outer buckets have their highest density
+        p * HalfNormal(s).pdf(0) at borders[1] (left) and just above borders[-2]
+        (right)."""
+        # FIX: the inherited mode used p / width and the bucket midpoint also for the
+        # outer buckets.
+        side_normals = (
+            self.halfnormal_with_p_weight_before(self.bucket_widths[0]),
+            self.halfnormal_with_p_weight_before(self.bucket_widths[-1]),
+        )
+        zero = torch.zeros((), device=self.borders.device, dtype=self.borders.dtype)
+        probs = logits.softmax(-1)
+        density = probs / self.bucket_widths
+        density[..., 0] = probs[..., 0] * side_normals[0].log_prob(zero).exp()
+        density[..., -1] = probs[..., -1] * side_normals[1].log_prob(zero).exp()
+        locations = self.borders[:-1] + self.bucket_widths / 2
+        locations[0] = self.borders[1]
+        # forward assigns y == borders[-2] to inner bucket K-2 (buckets are
+        # (b[i], b[i+1]]), so the right tail's peak is the next float above it.
+        # borders[1] itself is in bucket 0.
+        locations[-1] = torch.nextafter(
+            self.borders[-2], torch.full_like(self.borders[-2], torch.inf)
+        )
+        return locations[density.argmax(-1)]
 
     def entropy(self, logits: torch.Tensor) -> torch.Tensor:
         """Entropy of the full-support distribution (disjoint mixture).
