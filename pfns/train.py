@@ -220,6 +220,11 @@ def train(
             device,
             load_function=load_object_function,
         )
+        # The data loader and its dataset count the epochs themselves, and these
+        # counts select the batch shapes and the worker seeds. Continue them
+        # instead of starting the data again at epoch 1.
+        data_loader.epoch_count = start_epoch - 1  # __iter__ adds 1
+        data_loader.dataset.epoch_count = start_epoch
     else:
         print(
             f"Checkpoint file {c.train_state_dict_load_path} not found or load/save paths are identical and file doesn't exist. Starting from scratch."

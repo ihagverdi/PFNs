@@ -1,3 +1,6 @@
+from functools import partial
+
+import pytest
 import torch
 from pfns import train as train_module
 from pfns.batch_shape_sampler import BatchShapeSamplerConfig
@@ -86,3 +89,28 @@ def test_validation_batches_differ_from_training_batches(monkeypatch):
     assert len(train_loader.batches) == len(test_loader.batches) == 2
     for train_batch, test_batch in zip(train_loader.batches, test_loader.batches):
         assert not torch.equal(train_batch.x, test_batch.x)
+
+
+@pytest.mark.parametrize("num_workers", [0, 2])
+def test_resume_continues_the_data_epochs(monkeypatch, tmp_path, num_workers):
+    loaders = _record_loaders(monkeypatch)
+    path = str(tmp_path / "checkpoint.pt")
+    c = _config(epochs=1, num_workers=num_workers, train_state_dict_save_path=path)
+    train(c, device="cpu", reusable_config=False)
+    resumed = _config(
+        epochs=2,
+        num_workers=num_workers,
+        train_state_dict_save_path=path,
+        train_state_dict_load_path=path,
+    )
+    train(
+        resumed,
+        device="cpu",
+        reusable_config=False,
+        load_object_function=partial(torch.load, weights_only=False),
+    )
+
+    first_run, resumed_run = loaders[0], loaders[2]  # 1 and 3 are for validation
+    # batch.step is step + 10000 * epoch of the data
+    assert sorted(batch.step for batch in first_run.batches) == [10000, 10001]
+    assert sorted(batch.step for batch in resumed_run.batches) == [20000, 20001]
