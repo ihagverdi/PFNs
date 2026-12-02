@@ -427,3 +427,14 @@ def test_full_support_losses_per_bucket_sums_losses():
             expected[b] += nll[bucket == b].sum() / kept.sum()
 
     assert torch.allclose(dist.losses_per_bucket, expected)
+
+
+def test_bucket_borders_cover_all_ys():
+    ys = torch.arange(10.0)[torch.randperm(10)]  # 10 ys for 3 buckets
+    borders = bar_distribution.get_bucket_borders(3, ys=ys)
+    assert borders.tolist() == [0.0, 2.5, 5.5, 9.0]
+
+    torch.manual_seed(0)
+    ys = torch.randn(1003)
+    borders = bar_distribution.get_bucket_borders(10, ys=ys)
+    assert borders[0] == ys.min() and borders[-1] == ys.max()

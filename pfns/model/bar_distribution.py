@@ -989,15 +989,16 @@ def get_bucket_borders(
         assert (
             len(ys) > num_outputs
         ), f"Number of ys :{len(ys)} must be larger than num_outputs: {num_outputs}"
-        if len(ys) % num_outputs:
-            ys = ys[: -(len(ys) % num_outputs)]
-        ys_per_bucket = len(ys) // num_outputs
+        # Take the range before the trimming below, which drops the largest ys.
         if full_range is None:
             full_range = (ys.min(), ys.max())
         else:
             assert full_range[0] <= ys.min()
             assert full_range[1] >= ys.max()
             full_range = torch.tensor(full_range)  # type: ignore
+        if len(ys) % num_outputs:
+            ys = ys[: -(len(ys) % num_outputs)]
+        ys_per_bucket = len(ys) // num_outputs
 
         ys_sorted, ys_order = ys.sort(0)  # type: ignore
         borders = (
