@@ -773,7 +773,9 @@ def save_checkpoint(
         if scaler is not None:
             checkpoint["scaler_state_dict"] = scaler.state_dict()
         if save_function is None:
-            os.makedirs(os.path.dirname(train_state_dict_save_path), exist_ok=True)
+            directory = os.path.dirname(train_state_dict_save_path)
+            if directory:  # empty for a file in the working directory
+                os.makedirs(directory, exist_ok=True)
             save_function = torch.save
         save_function(checkpoint, train_state_dict_save_path)
     except Exception as e:

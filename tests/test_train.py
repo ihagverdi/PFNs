@@ -147,3 +147,12 @@ def test_checkpoint_keeps_the_loss_scale(tmp_path):
     )
 
     assert resumed_scaler.get_scale() == 8.0
+
+
+def test_checkpoint_in_the_working_directory(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    c = _config(epochs=1)
+    model = c.model.create_model()
+    optimizer = c.optimizer.create_optimizer(model.parameters())
+    save_checkpoint(model, optimizer, "checkpoint.pt", epoch=1, config=c)
+    assert (tmp_path / "checkpoint.pt").exists()
