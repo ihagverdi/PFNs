@@ -103,6 +103,33 @@ def test_compute_loss_gaussian_nll():
     assert nan_share == 0.0
 
 
+@pytest.mark.parametrize("x_only_mode", [False, True])
+def test_compute_loss_gaussian_nll_nan_targets_give_finite_gradients(x_only_mode):
+    torch.manual_seed(0)
+    if x_only_mode:  # one target per feature
+        output = torch.randn(2, 4, 3, 2, requires_grad=True)
+        targets = torch.randn(2, 4, 3)
+        nan_position = (0, 0, 1)
+    else:
+        output = torch.randn(2, 4, 2, requires_grad=True)
+        targets = torch.randn(2, 4)
+        nan_position = (0, 0)
+    targets[nan_position] = float("nan")
+
+    loss, _ = compute_loss(
+        output,
+        targets.clone(),
+        nn.GaussianNLLLoss(reduction="none"),
+        n_targets_per_input=1,
+        x_only_mode=x_only_mode,
+    )
+    loss.backward()
+
+    assert torch.isfinite(loss)
+    assert torch.isfinite(output.grad).all()
+    assert (output.grad[nan_position] == 0).all()
+
+
 def _bar_distribution_losses(nan_positions):
     torch.manual_seed(0)
     criterion = FullSupportBarDistribution(torch.linspace(-3, 3, 11))

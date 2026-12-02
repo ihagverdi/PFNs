@@ -700,9 +700,11 @@ def compute_loss(
 
         mean_pred = output[..., 0]
         var_pred = output[..., 1].abs()
+        # Replace the NaN targets by a finite value. Their losses are dropped below,
+        # but a NaN loss would still give NaN gradients where it is dropped.
         losses = criterion(
             mean_pred.flatten(),
-            targets.flatten(),
+            torch.where(nan_targets, 0.0, targets).flatten(),
             var=var_pred.flatten(),
         )
         losses = losses.view(*targets.shape)
