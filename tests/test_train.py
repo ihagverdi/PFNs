@@ -1,4 +1,7 @@
-from dataclasses import replace
+import contextlib
+import math
+import os
+from dataclasses import dataclass, replace
 from functools import partial
 
 import pytest
@@ -86,6 +89,23 @@ def test_compute_loss_cross_entropy():
     assert nan_share == 0.0
 
 
+def test_compute_loss_cross_entropy_without_class_weights():
+    torch.manual_seed(0)
+    output = torch.randn(2, 4, 3)
+    targets = torch.randint(0, 3, (2, 4)).float()
+    criterion = nn.CrossEntropyLoss(reduction="none")
+
+    loss, nan_share = compute_loss(
+        output, targets.clone(), criterion, n_targets_per_input=1, x_only_mode=False
+    )
+
+    expected = nn.functional.cross_entropy(
+        output.reshape(-1, 3), targets.long().flatten()
+    )
+    assert torch.allclose(loss, expected)
+    assert nan_share == 0.0
+
+
 def test_compute_loss_gaussian_nll():
     torch.manual_seed(0)
     output = torch.randn(2, 4, 2)
@@ -101,6 +121,33 @@ def test_compute_loss_gaussian_nll():
     )
     assert torch.allclose(loss, expected)
     assert nan_share == 0.0
+
+
+@pytest.mark.parametrize("x_only_mode", [False, True])
+def test_compute_loss_gaussian_nll_nan_targets_give_finite_gradients(x_only_mode):
+    torch.manual_seed(0)
+    if x_only_mode:  # one target per feature
+        output = torch.randn(2, 4, 3, 2, requires_grad=True)
+        targets = torch.randn(2, 4, 3)
+        nan_position = (0, 0, 1)
+    else:
+        output = torch.randn(2, 4, 2, requires_grad=True)
+        targets = torch.randn(2, 4)
+        nan_position = (0, 0)
+    targets[nan_position] = float("nan")
+
+    loss, _ = compute_loss(
+        output,
+        targets.clone(),
+        nn.GaussianNLLLoss(reduction="none"),
+        n_targets_per_input=1,
+        x_only_mode=x_only_mode,
+    )
+    loss.backward()
+
+    assert torch.isfinite(loss)
+    assert torch.isfinite(output.grad).all()
+    assert (output.grad[nan_position] == 0).all()
 
 
 def _bar_distribution_losses(nan_positions):
@@ -211,6 +258,64 @@ def test_steps_with_nan_gradients_are_skipped(monkeypatch, capsys):
     assert "| skipped steps 2 " in capsys.readouterr().out
 
 
+@dataclass(frozen=True)
+class _NoTrainingRowsAtEvenSteps(BatchShapeSamplerConfig):
+    """Batch shapes without training rows at the even steps of an epoch."""
+
+    def sample_batch_shape(self, epoch: int, step: int):
+        shape = super().sample_batch_shape(epoch, step)
+        return replace(shape, single_eval_pos=0 if step % 2 == 0 else 3)
+
+
+class _CpuDistributedDataParallel(torch.nn.parallel.DistributedDataParallel):
+    """DistributedDataParallel for a CPU model.
+
+    train() passes the GPU of its rank as device_ids and output_device, which a
+    CPU model does not take. All other arguments go to DistributedDataParallel.
+    """
+
+    def __init__(self, module, device_ids=None, output_device=None, **kwargs):
+        super().__init__(module, **kwargs)
+
+
+def test_distributed_training_through_steps_without_training_rows(
+    monkeypatch, tmp_path
+):
+    """Without training rows the item attention weights get no gradient.
+
+    DistributedDataParallel, as train() builds it, must still accept the steps
+    after such a step. The run uses one process of the gloo backend on the CPU.
+    """
+
+    def init_single_process_group(device):
+        torch.distributed.init_process_group(
+            "gloo",
+            store=torch.distributed.FileStore(str(tmp_path / "store"), 1),
+            rank=0,
+            world_size=1,
+        )
+        return True, 0, "cpu"
+
+    monkeypatch.setattr(train_module, "init_dist", init_single_process_group)
+    monkeypatch.setattr(
+        torch.nn.parallel, "DistributedDataParallel", _CpuDistributedDataParallel
+    )
+    c = replace(
+        _config(epochs=2, num_workers=0),
+        batch_shape_sampler=_NoTrainingRowsAtEvenSteps(
+            batch_size=2, max_seq_len=6, max_num_features=2
+        ),
+    )
+    torch.manual_seed(0)
+    try:
+        result = train(c, device="cpu", reusable_config=False)
+    finally:
+        if torch.distributed.is_initialized():
+            torch.distributed.destroy_process_group()
+
+    assert math.isfinite(result["total_loss"])
+
+
 def test_loaders_use_the_config_seed(monkeypatch):
     loaders = _record_loaders(monkeypatch)
     c = _config(epochs=1, validation_period=1, num_workers=0)
@@ -312,6 +417,55 @@ def test_checkpoint_keeps_the_loss_scale(tmp_path):
     )
 
     assert resumed_scaler.get_scale() == 8.0
+
+
+def _failing_torch_save(obj, f, *args, **kwargs):
+    """Stand-in for torch.save that writes part of a file and then fails."""
+    if isinstance(f, str):
+        with open(f, "wb") as file:
+            file.write(b"partial")
+    else:
+        f.write(b"partial")
+    raise OSError("No space left on device")
+
+
+@pytest.mark.parametrize("custom_save_function", [False, True])
+def test_failed_checkpoint_save_raises(monkeypatch, tmp_path, custom_save_function):
+    c = _config(epochs=1)
+    model = c.model.create_model()
+    optimizer = c.optimizer.create_optimizer(model.parameters())
+    if custom_save_function:
+        save_function = _failing_torch_save
+    else:
+        save_function = None
+        monkeypatch.setattr(torch, "save", _failing_torch_save)
+
+    with pytest.raises(OSError):
+        save_checkpoint(
+            model,
+            optimizer,
+            str(tmp_path / "checkpoint.pt"),
+            epoch=1,
+            config=c,
+            save_function=save_function,
+        )
+
+
+def test_failed_checkpoint_save_keeps_the_previous_checkpoint(monkeypatch, tmp_path):
+    c = _config(epochs=1)
+    path = str(tmp_path / "checkpoint.pt")
+    model = c.model.create_model()
+    optimizer = c.optimizer.create_optimizer(model.parameters())
+    save_checkpoint(model, optimizer, path, epoch=1, config=c)
+    assert os.listdir(tmp_path) == ["checkpoint.pt"]
+
+    monkeypatch.setattr(torch, "save", _failing_torch_save)
+    with contextlib.suppress(OSError):  # that it raises is tested on its own
+        save_checkpoint(model, optimizer, path, epoch=2, config=c)
+    monkeypatch.undo()
+
+    assert torch.load(path, weights_only=False)["epoch"] == 1
+    assert os.listdir(tmp_path) == ["checkpoint.pt"]
 
 
 def test_checkpoint_in_the_working_directory(monkeypatch, tmp_path):

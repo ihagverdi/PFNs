@@ -689,11 +689,17 @@ class MultiHeadAttention(torch.nn.Module):
 
             if torch.cuda.is_available():
                 device = torch.cuda.current_device()
-                capability = torch.cuda.get_device_capability(device)
-                nvidia_compute_capability = f"{capability[0]}.{capability[1]}"
+                # (major, minor) as numbers: compared as strings, "10.0" < "8".
+                nvidia_compute_capability = tuple(
+                    torch.cuda.get_device_capability(device)
+                )
             else:
                 nvidia_compute_capability = None
-            USE_TORCH_2_GQA = nvidia_compute_capability >= "8" and TORCH_2_SUPPORTS_GQ
+            USE_TORCH_2_GQA = (
+                nvidia_compute_capability is not None
+                and nvidia_compute_capability >= (8, 0)
+                and TORCH_2_SUPPORTS_GQ
+            )
 
             # TODO: add logging for something like this
             # if use_flash_attention and USE_TORCH_2_GQA:

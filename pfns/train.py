@@ -275,6 +275,9 @@ def train(
             device_ids=[rank],
             output_device=rank,
             broadcast_buffers=False,
+            # Without training rows (single_eval_pos=0) the item attention adds
+            # nothing, so its weights get no gradient in that step.
+            find_unused_parameters=True,
         )
 
     # check that everything uses up-to-date APIs
@@ -700,9 +703,11 @@ def compute_loss(
 
         mean_pred = output[..., 0]
         var_pred = output[..., 1].abs()
+        # Replace the NaN targets by a finite value. Their losses are dropped below,
+        # but a NaN loss would still give NaN gradients where it is dropped.
         losses = criterion(
             mean_pred.flatten(),
-            targets.flatten(),
+            torch.where(nan_targets, 0.0, targets).flatten(),
             var=var_pred.flatten(),
         )
         losses = losses.view(*targets.shape)
@@ -713,7 +718,7 @@ def compute_loss(
     elif isinstance(criterion, nn.CrossEntropyLoss):
         targets[torch.isnan(targets)] = -100
         losses = criterion(
-            output.reshape(-1, len(criterion.weight)),
+            output.reshape(-1, output.shape[-1]),
             targets.long().flatten(),
         )
         losses = losses.view(*targets.shape)
@@ -841,6 +846,13 @@ def save_checkpoint(
     save_function: tp.Callable | None = None,
     scaler: GradScaler | None = None,
 ):
+    """Save the training state to train_state_dict_save_path.
+
+    Without save_function, the checkpoint is written with torch.save to a
+    temporary file next to the path and then moved to the path, so a failed save
+    keeps the previous checkpoint. A failed save raises its exception, so that
+    training does not go on without checkpoints.
+    """
     set_model_to(model, optimizer, "eval")
     save_model = (
         model.module
@@ -859,10 +871,31 @@ def save_checkpoint(
         if scaler is not None:
             checkpoint["scaler_state_dict"] = scaler.state_dict()
         if save_function is None:
-            directory = os.path.dirname(train_state_dict_save_path)
-            if directory:  # empty for a file in the working directory
-                os.makedirs(directory, exist_ok=True)
-            save_function = torch.save
-        save_function(checkpoint, train_state_dict_save_path)
+            save_atomically(checkpoint, train_state_dict_save_path)
+        else:
+            save_function(checkpoint, train_state_dict_save_path)
     except Exception as e:
         print(f"Error saving checkpoint: {e}")
+        raise
+
+
+def save_atomically(obj, path: str) -> None:
+    """Save obj with torch.save, so that path holds either its old or its new file.
+
+    The file is written to path + ".tmp" in the same directory and then replaces
+    the file at path. If the save fails, the temporary file is removed.
+    """
+    directory = os.path.dirname(path)
+    if directory:  # empty for a file in the working directory
+        os.makedirs(directory, exist_ok=True)
+    temporary_path = path + ".tmp"
+    try:
+        with open(temporary_path, "wb") as f:
+            torch.save(obj, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temporary_path, path)
+    except BaseException:
+        if os.path.exists(temporary_path):
+            os.remove(temporary_path)
+        raise
