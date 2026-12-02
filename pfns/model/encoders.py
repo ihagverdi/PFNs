@@ -346,7 +346,9 @@ class SeqEncStep(nn.Module):
             The updated state dictionary with the output tensors assigned to the output keys.
         """
         args = [state[in_key] for in_key in self.in_keys]
-        if hasattr(self, "_fit"):
+        # SeqEncStep defines all three methods, so check which ones the subclass
+        # implements.
+        if type(self)._fit is not SeqEncStep._fit:
             if kwargs["single_eval_pos"] or not cache_trainset_representation:
                 self._fit(*args, **kwargs)
             out = self._transform(*args, **kwargs)

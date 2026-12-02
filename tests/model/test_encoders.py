@@ -5,6 +5,7 @@ from pfns.model.encoders import (
     EncoderConfig,
     InputNormalizationEncoderStep,
     NanHandlingEncoderStep,
+    SeqEncStep,
     VariableNumFeaturesEncoderStep,
 )
 from pfns.model.transformer_config import TransformerConfig
@@ -139,3 +140,16 @@ def test_train_normalization_with_one_training_row():
     # one row gives a mean but no spread: no outlier clipping, only centering
     assert torch.allclose(out, x - x[0])
     assert torch.allclose(out_changed[1:], out[1:] + 1.0)
+
+
+class _ShiftStep(SeqEncStep):
+    """A step that implements only _forward, as the SeqEncStep docstring allows."""
+
+    def _forward(self, x, **kwargs):
+        return (x + 1.0,)
+
+
+def test_seq_enc_step_with_forward_only():
+    x = torch.randn(5, 3, 2)
+    out = _ShiftStep()({"main": x}, single_eval_pos=3)["main"]
+    assert torch.equal(out, x + 1.0)
