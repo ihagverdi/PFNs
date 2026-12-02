@@ -748,3 +748,46 @@ def test_sequence_first_without_training_rows(y_shape):
 
     assert output.shape == (4, 3, 3)
     assert torch.allclose(output, reference.transpose(0, 1))
+
+
+class _FakeCudaGenerators:
+    """The random states of two CUDA devices, one byte each."""
+
+    def __init__(self):
+        self.states = [torch.tensor([10], dtype=torch.uint8)] * 2
+
+    def get_rng_state(self, device="cuda"):
+        return self.states[torch.device(device).index or 0]
+
+    def set_rng_state(self, state, device="cuda"):
+        self.states[torch.device(device).index or 0] = state
+
+    def get_rng_state_all(self):
+        return list(self.states)
+
+    def set_rng_state_all(self, states):
+        self.states = list(states)
+
+
+def test_isolate_torch_rng_restores_every_cuda_device(monkeypatch):
+    cuda = _FakeCudaGenerators()
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    # The former code used the functions of one device, the fix those of all.
+    for name in [
+        "get_rng_state",
+        "set_rng_state",
+        "get_rng_state_all",
+        "set_rng_state_all",
+    ]:
+        monkeypatch.setattr(torch.cuda, name, getattr(cuda, name))
+
+    def manual_seed(seed):  # seeds the CPU and every CUDA device, as torch does
+        torch.random.default_generator.manual_seed(seed)
+        cuda.states = [torch.tensor([seed], dtype=torch.uint8)] * 2
+
+    monkeypatch.setattr(torch, "manual_seed", manual_seed)
+
+    with isolate_torch_rng(seed=123, device=torch.device("cuda:0")):
+        assert [state.item() for state in cuda.states] == [123, 123]
+
+    assert [state.item() for state in cuda.states] == [10, 10]

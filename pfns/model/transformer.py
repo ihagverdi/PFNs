@@ -911,17 +911,20 @@ def isolate_torch_rng(seed: int, device: torch.device) -> Generator[None, None, 
     """
     Use the specified seed within the context manager (`with isolate_torch_rng(...)`)
     and return to the original state after the context manager exits.
+
+    torch.manual_seed seeds every CUDA device, so the states of all CUDA devices
+    are restored, whatever the device.
     """
     torch_rng_state = torch.get_rng_state()
     if torch.cuda.is_available():
-        torch_cuda_rng_state = torch.cuda.get_rng_state(device=device)
+        torch_cuda_rng_states = torch.cuda.get_rng_state_all()
     torch.manual_seed(seed)
     try:
         yield
     finally:
         torch.set_rng_state(torch_rng_state)
         if torch.cuda.is_available():
-            torch.cuda.set_rng_state(torch_cuda_rng_state, device=device)
+            torch.cuda.set_rng_state_all(torch_cuda_rng_states)
 
 
 def get_rope_vals(
