@@ -915,6 +915,10 @@ def remove_outliers(
         )
         cut_off = data_std * n_sigma
         lower, upper = data_mean - cut_off, data_mean + cut_off
+        # The std of fewer than two values is NaN, and NaN bounds would turn all of
+        # X into NaN. There is no spread to judge outliers by, so do not clip.
+        lower = torch.where(torch.isnan(lower), -torch.inf, lower)
+        upper = torch.where(torch.isnan(upper), torch.inf, upper)
 
     X = torch.maximum(-torch.log(1 + torch.abs(X)) + lower, X)
     X = torch.minimum(torch.log(1 + torch.abs(X)) + upper, X)
