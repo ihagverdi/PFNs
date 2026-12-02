@@ -358,6 +358,11 @@ def train(
                     + f"| max gpu mem {f'{max_gpu_mem_gb:.1f}' if max_gpu_mem_gb is not None else 'N/A'} GiB "
                     + f"| gpu utilization {f'{gpu_utilization:.1f}' if gpu_utilization is not None else 'N/A'} %"
                     + f"| nan share {epoch_result.nan_share:5.2f} ignore share (for classification tasks) {epoch_result.ignore_share:5.4f} "
+                    + (
+                        f"| skipped steps {epoch_result.skipped_steps} "
+                        if epoch_result.skipped_steps
+                        else ""
+                    )
                 )
                 print("-" * 89)
 
@@ -371,6 +376,9 @@ def train(
                     "epoch/forward_time", epoch_result.forward_time, epoch
                 )
                 writer.add_scalar("epoch/nan_share", epoch_result.nan_share, epoch)
+                writer.add_scalar(
+                    "epoch/skipped_steps", epoch_result.skipped_steps, epoch
+                )
                 writer.add_scalar(
                     "epoch/ignore_share", epoch_result.ignore_share, epoch
                 )
@@ -567,7 +575,7 @@ def train_or_evaluate_epoch(
                     )
 
                     # todo i should run metrics on this
-                    torch.nn.utils.clip_grad_norm_(
+                    grad_norm = torch.nn.utils.clip_grad_norm_(
                         model.parameters(), 1.0
                     )  # noop if no grads available
 
@@ -592,8 +600,12 @@ def train_or_evaluate_epoch(
                         if scaler:
                             scaler.step(optimizer)
                             scaler.update()
-                        else:
+                        elif torch.isfinite(grad_norm):
                             optimizer.step()
+                        else:
+                            # An inf or NaN gradient would make the weights NaN.
+                            # The GradScaler skips such steps in the same way.
+                            metrics.skipped_steps += 1
                         optimizer.zero_grad()
 
                 step_time = time.time() - before_forward

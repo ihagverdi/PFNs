@@ -194,6 +194,23 @@ def test_validation_keeps_the_training_batches(monkeypatch):
         assert torch.equal(first.x, second.x)
 
 
+def test_steps_with_nan_gradients_are_skipped(monkeypatch, capsys):
+    def nan_loss(*args, **kwargs):
+        loss, nan_share = compute_loss(*args, **kwargs)
+        return loss * float("nan"), nan_share
+
+    monkeypatch.setattr(train_module, "compute_loss", nan_loss)
+    c = replace(_config(epochs=1, num_workers=0), verbose=True)
+    torch.manual_seed(0)
+    initial = dict(c.model.create_model().named_parameters())
+    torch.manual_seed(0)
+    model = train(c, device="cpu", reusable_config=False)["model"]
+
+    for name, value in model.named_parameters():
+        assert torch.equal(value, initial[name]), name
+    assert "| skipped steps 2 " in capsys.readouterr().out
+
+
 def test_loaders_use_the_config_seed(monkeypatch):
     loaders = _record_loaders(monkeypatch)
     c = _config(epochs=1, validation_period=1, num_workers=0)
