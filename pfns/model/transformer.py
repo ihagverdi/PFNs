@@ -882,6 +882,9 @@ class LayerStack(nn.Module):
                 self.min_num_layers_layer_dropout == self.num_layers
             ), "half_layers only works without layer dropout"
             n_layers = self.num_layers // 2
+        elif not self.training:
+            # Layer dropout is a training regularizer: evaluation uses all layers.
+            n_layers = self.num_layers
         else:
             n_layers = torch.randint(
                 low=self.min_num_layers_layer_dropout,

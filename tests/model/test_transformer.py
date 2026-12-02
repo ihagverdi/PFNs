@@ -692,3 +692,36 @@ def test_transformer_overfit(attention_between_features):
                     print("Successfully overfit the data!")
                     return
     raise Exception("Failed to overfit the data.")
+
+
+def test_layer_dropout_only_in_training():
+    torch.manual_seed(0)
+    model = TableTransformer(
+        ninp=16,
+        nhead=2,
+        nhid=32,
+        nlayers=4,
+        zero_init=False,
+        min_num_layers_layer_dropout=1,
+        decoder_dict={"standard": (None, 3)},
+    )
+    x = torch.randn(2, 6, 2)
+    y = torch.randn(2, 4)
+
+    model.eval()
+    rng_state = torch.get_rng_state()
+    with torch.no_grad():
+        outputs = [model(x=x, y=y) for _ in range(8)]
+    assert torch.equal(torch.get_rng_state(), rng_state)
+    for output in outputs[1:]:
+        assert torch.equal(output, outputs[0])
+
+    model.transformer_layers.min_num_layers_layer_dropout = 4  # no layer dropout
+    with torch.no_grad():
+        assert torch.equal(model(x=x, y=y), outputs[0])
+
+    model.transformer_layers.min_num_layers_layer_dropout = 1
+    model.train()
+    with torch.no_grad():
+        train_outputs = [model(x=x, y=y) for _ in range(8)]
+    assert any(not torch.equal(o, train_outputs[0]) for o in train_outputs[1:])
