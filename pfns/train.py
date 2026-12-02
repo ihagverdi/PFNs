@@ -622,8 +622,12 @@ def compute_loss(
         criterion: The criterion to use.
         n_targets_per_input: The number of targets per input.
 
+    Targets that are NaN carry no loss: each sequence is averaged over its other
+    targets, and a sequence without any such target counts as NaN.
+
     Returns:
-        The losses, shape (batch_size, num_eval_positions)
+        The mean of the sequence losses that are not NaN, and the share of sequences
+        whose loss is NaN.
     """
     if (
         len(output.shape) == 3
@@ -645,6 +649,9 @@ def compute_loss(
         f"This might be because you are missing trailing "
         "1 dimension in the target."
     )
+
+    # Note the NaN targets before the branches below replace them by -100.
+    nan_targets = torch.isnan(targets)
 
     if isinstance(criterion, nn.GaussianNLLLoss):
         assert (
@@ -674,15 +681,18 @@ def compute_loss(
         losses = criterion(output, targets.unsqueeze(-1))
     # mean over the last dimension (either features or target repetitions)
     if x_only_mode:
-        loss = losses[~torch.isnan(targets)].mean()
+        loss = losses[~nan_targets].mean()
         nan_share = torch.tensor(0.0)
     else:
-        losses = losses.mean(-1)
-
+        # Average each sequence over its targets that are not NaN, instead of
+        # counting NaN targets as zero losses. The factor is exactly 1 without NaN
+        # targets. A NaN loss of another target still makes its sequence NaN, and
+        # torch_nanmean ignores that sequence.
+        losses = torch.where(nan_targets, torch.zeros_like(losses), losses)
+        num_valid_targets = (~nan_targets).flatten(1).sum(1)
+        valid_factor = (nan_targets[0].numel() / num_valid_targets).to(losses.dtype)
         loss, nan_share = utils.torch_nanmean(
-            losses.mean(
-                1
-            ),  # loss per sequence without nanmean, if any loss in a sequence is nan, the whole sequence is ignored
+            losses.mean(-1).mean(1) * valid_factor,
             return_nanshare=True,
         )  # loss and nan_share are both scalar tensors
 

@@ -4,12 +4,16 @@ import pytest
 import torch
 from pfns import train as train_module
 from pfns.batch_shape_sampler import BatchShapeSamplerConfig
-from pfns.model.bar_distribution import BarDistributionConfig
+from pfns.model.bar_distribution import (
+    BarDistributionConfig,
+    FullSupportBarDistribution,
+)
 from pfns.model.transformer_config import TransformerConfig
 from pfns.optimizer import OptimizerConfig
 from pfns.priors.data_loading import StandardDataLoader
 from pfns.priors.prior import AdhocPriorConfig, Batch
 from pfns.train import compute_loss, load_checkpoint, MainConfig, save_checkpoint, train
+from pfns.utils import torch_nanmean
 from torch import nn
 from torch.amp import GradScaler
 
@@ -96,6 +100,59 @@ def test_compute_loss_gaussian_nll():
     )
     assert torch.allclose(loss, expected)
     assert nan_share == 0.0
+
+
+def _bar_distribution_losses(nan_positions):
+    torch.manual_seed(0)
+    criterion = FullSupportBarDistribution(torch.linspace(-3, 3, 11))
+    output = torch.randn(2, 4, 10)
+    targets = torch.randn(2, 4)
+    for position in nan_positions:
+        targets[position] = float("nan")
+    loss, nan_share = compute_loss(
+        output, targets.clone(), criterion, n_targets_per_input=1, x_only_mode=False
+    )
+    # The per-target losses in the shapes that compute_loss uses: (2, 4, 1).
+    return loss, nan_share, criterion(output.unsqueeze(2), targets[..., None, None])
+
+
+def test_compute_loss_averages_over_targets_that_are_not_nan():
+    loss, nan_share, losses = _bar_distribution_losses([(0, 0), (0, 1)])
+
+    expected = (losses[0, 2:].mean() + losses[1].mean()) / 2
+    assert torch.allclose(loss, expected)
+    assert nan_share == 0.0
+
+
+def test_compute_loss_ignores_sequences_without_targets():
+    loss, nan_share, losses = _bar_distribution_losses([(0, slice(None))])
+
+    assert torch.allclose(loss, losses[1].mean())
+    assert nan_share == 0.5
+
+
+def test_compute_loss_without_nan_targets_is_unchanged():
+    loss, nan_share, losses = _bar_distribution_losses([])
+
+    # The formula of compute_loss before NaN targets were excluded.
+    assert torch.equal(loss, torch_nanmean(losses.mean(-1).mean(1)))
+    assert nan_share == 0.0
+
+
+def test_compute_loss_mse_ignores_nan_targets():
+    torch.manual_seed(0)
+    output = torch.randn(2, 4, 1)
+    targets = torch.randn(2, 4)
+    targets[0, 0] = float("nan")
+    criterion = nn.MSELoss(reduction="none")
+
+    loss, _ = compute_loss(
+        output, targets.clone(), criterion, n_targets_per_input=1, x_only_mode=False
+    )
+
+    errors = (output[..., 0] - targets) ** 2
+    expected = (errors[0, 1:].mean() + errors[1].mean()) / 2
+    assert torch.allclose(loss, expected)
 
 
 def test_validation_batches_differ_from_training_batches(monkeypatch):
