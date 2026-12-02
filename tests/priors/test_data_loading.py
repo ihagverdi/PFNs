@@ -1,6 +1,11 @@
+import random
+from types import SimpleNamespace
+
+import numpy as np
 import pytest
 import torch
 from pfns.batch_shape_sampler import BatchShapeSamplerConfig
+from pfns.priors import data_loading
 from pfns.priors.data_loading import StandardDataLoader
 from pfns.priors.prior import Batch
 
@@ -36,3 +41,40 @@ class _LoaderSubclass(StandardDataLoader):
 def test_loader_subclass_keeps_its_class():
     loader = _loader(num_steps=1, num_workers=0, loader_class=_LoaderSubclass)
     assert type(loader) is _LoaderSubclass
+
+
+def _worker_draws(monkeypatch, worker_id, rank, epoch):
+    """Run worker_init_fn as one worker of one rank and return its first draws."""
+    monkeypatch.setattr(data_loading.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(data_loading.dist, "get_rank", lambda: rank)
+    worker_info = SimpleNamespace(dataset=SimpleNamespace(epoch_count=None))
+    monkeypatch.setattr(torch.utils.data, "get_worker_info", lambda: worker_info)
+    monkeypatch.setattr(torch, "set_num_threads", lambda num_threads: None)
+    # worker_init_fn sets these variables; setenv restores them after the test.
+    monkeypatch.setenv("OMP_NUM_THREADS", "1")
+    monkeypatch.setenv("MKL_NUM_THREADS", "1")
+
+    numpy_state, python_state = np.random.get_state(), random.getstate()
+    with torch.random.fork_rng(devices=[]):
+        data_loading.worker_init_fn(worker_id, epoch=epoch)
+        draws = (torch.rand(1).item(), np.random.rand(), random.random())
+    np.random.set_state(numpy_state)
+    random.setstate(python_state)
+    return draws
+
+
+# Pairs of (worker_id, rank, epoch) whose seeds were equal under the former seed
+# worker_id + 100 * rank + 10000 * epoch.
+@pytest.mark.parametrize(
+    "first, second",
+    [((100, 0, 1), (0, 1, 1)), ((0, 100, 1), (0, 0, 2))],
+)
+def test_workers_draw_different_data(monkeypatch, first, second):
+    first_draws = _worker_draws(monkeypatch, *first)
+    second_draws = _worker_draws(monkeypatch, *second)
+    for first_draw, second_draw in zip(first_draws, second_draws):
+        assert first_draw != second_draw
+
+
+def test_worker_draws_are_reproducible(monkeypatch):
+    assert _worker_draws(monkeypatch, 1, 0, 1) == _worker_draws(monkeypatch, 1, 0, 1)

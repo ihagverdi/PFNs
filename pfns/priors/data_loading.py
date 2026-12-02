@@ -15,9 +15,18 @@ from typing_extensions import override
 
 
 # Seed offset for validation data loaders, so that their workers do not draw the
-# batches of the training workers. It lies far above all training seeds and keeps
-# the seeds below 2**32, the limit of np.random.seed.
+# batches of the training workers.
 VALIDATION_SEED_OFFSET = 2**31
+
+
+def worker_seed(seed_offset: int, rank: int, epoch: int, worker_id: int) -> int:
+    """Return the 64-bit seed of one data worker.
+
+    A string seed is hashed, so that the seeds of different workers, ranks, epochs
+    and offsets do not collide, as a sum such as worker_id + 100 * rank does
+    beyond 100 workers.
+    """
+    return random.Random(f"{seed_offset}-{rank}-{epoch}-{worker_id}").getrandbits(64)
 
 
 def worker_init_fn(worker_id: int, epoch: int, seed_offset: int = 0):
@@ -33,14 +42,13 @@ def worker_init_fn(worker_id: int, epoch: int, seed_offset: int = 0):
     else:
         rank = 0
 
-    worker_seed = worker_id
-    seed = worker_seed + rank * 100 + epoch * 10000 + seed_offset
+    seed = worker_seed(seed_offset, rank, epoch, worker_id)
 
     torch.manual_seed(seed)
     # No need to seed cuda in worker_init_fn if data loading is CPU-only
     # torch.cuda.manual_seed(seed)
     # torch.cuda.manual_seed_all(seed)
-    np.random.seed(seed)
+    np.random.seed([seed & 0xFFFFFFFF, seed >> 32])  # takes 32-bit words
     random.seed(seed)  # Also seed Python's random module if used
 
     worker_info = torch.utils.data.get_worker_info()
