@@ -70,3 +70,9 @@ def test_default_x_encoder_does_not_use_test_rows():
 
     assert torch.equal(out["train_embeddings"], out_changed["train_embeddings"])
     assert torch.equal(out["standard"][:, 0], out_changed["standard"][:, 0])
+
+
+def test_variable_num_features_without_features():
+    step = VariableNumFeaturesEncoderStep(num_features=2)
+    out = step({"main": torch.zeros(5, 3, 0)}, single_eval_pos=3)["main"]
+    assert torch.equal(out, torch.zeros(5, 3, 2))
