@@ -666,6 +666,21 @@ class InputNormalizationEncoderStep(SeqEncStep):
             **kwargs: Additional keyword arguments (unused).
         """
         normalize_position = single_eval_pos if self.normalize_on_train_only else -1
+        if self.normalize_on_train_only and not single_eval_pos:
+            # Without training rows there are no statistics. The helpers would use
+            # all rows for normalize_positions=0, i.e. the test rows, so keep the
+            # input as it is instead.
+            stats_kwargs = dict(size=x.shape[1:], device=x.device, dtype=x.dtype)
+            self.lower_for_outlier_removal = torch.full(
+                fill_value=-torch.inf, **stats_kwargs
+            )
+            self.upper_for_outlier_removal = torch.full(
+                fill_value=torch.inf, **stats_kwargs
+            )
+            self.mean_for_normalization = torch.zeros(**stats_kwargs)
+            self.std_for_normalization = torch.ones(**stats_kwargs)
+            return
+
         if self.remove_outliers:
             (
                 x,

@@ -3,6 +3,7 @@ import torch
 from pfns.model.bar_distribution import BarDistributionConfig
 from pfns.model.encoders import (
     EncoderConfig,
+    InputNormalizationEncoderStep,
     NanHandlingEncoderStep,
     VariableNumFeaturesEncoderStep,
 )
@@ -104,3 +105,22 @@ def test_infinite_training_target_gives_finite_predictions():
         out = model(x=x, y=y)
 
     assert torch.isfinite(out).all()
+
+
+def _train_normalization_step():
+    return InputNormalizationEncoderStep(
+        normalize_on_train_only=True, normalize_x=True, remove_outliers=True
+    )
+
+
+def test_train_normalization_without_training_rows_does_not_use_test_rows():
+    step = _train_normalization_step()
+    x = 3.0 * torch.randn(6, 4, 2) + 1.0
+    changed = x.clone()
+    changed[1:] += torch.randn_like(changed[1:])
+
+    out = step({"main": x}, single_eval_pos=0)["main"]
+    out_changed = step({"main": changed}, single_eval_pos=0)["main"]
+
+    assert torch.equal(out[0], out_changed[0])
+    assert torch.equal(out, x)  # no statistics: the input is kept
