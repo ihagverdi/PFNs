@@ -46,13 +46,14 @@ class BatchShapeSamplerConfig(BaseConfig):
         # it seems to be beneficial to oversample small numbers of features
         num_features = rng.randint(self.min_num_features, self.max_num_features)
 
+        # Keep at least one test instance: a batch without one has no loss.
         single_eval_pos = rng.randint(
             self.min_single_eval_pos,
             self.max_seq_len
             - (
                 self.fixed_num_test_instances
                 if self.fixed_num_test_instances is not None
-                else 0
+                else 1
             ),
         )
 
