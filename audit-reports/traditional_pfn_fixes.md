@@ -50,7 +50,7 @@ The pre-commit configuration of the repository was run with its pinned versions 
 
 ## 7. Merge with the other audit branches
 
-`audit/traditional-pfn` merges with `audit/shared` and `audit/tabpfn-v2` without conflict. Test suite of the merge: 144 passed, 5 failed, with the same 5 failures as in section 5.
+`audit/traditional-pfn` merges with `audit/shared` and `audit/tabpfn-v2` without conflict. Test suite of the merge: 162 passed, 5 failed, with the same 5 failures as in section 5.
 
 ## 8. Effect on existing models
 
