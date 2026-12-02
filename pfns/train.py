@@ -658,6 +658,7 @@ def compute_loss(
             output.reshape(-1, len(criterion.weight)),
             targets.long().flatten(),
         )
+        losses = losses.view(*targets.shape)
     else:
         losses = criterion(output, targets.unsqueeze(-1))
     # mean over the last dimension (either features or target repetitions)
