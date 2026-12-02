@@ -1,3 +1,4 @@
+from dataclasses import replace
 from functools import partial
 
 import pytest
@@ -202,29 +203,72 @@ def test_loaders_use_the_config_seed(monkeypatch):
     assert all(loader.seed == c.batch_shape_sampler.seed for loader in loaders)
 
 
-@pytest.mark.parametrize("num_workers", [0, 2])
-def test_resume_continues_the_data_epochs(monkeypatch, tmp_path, num_workers):
-    loaders = _record_loaders(monkeypatch)
-    path = str(tmp_path / "checkpoint.pt")
-    c = _config(epochs=1, num_workers=num_workers, train_state_dict_save_path=path)
-    train(c, device="cpu", reusable_config=False)
-    resumed = _config(
-        epochs=2,
-        num_workers=num_workers,
-        train_state_dict_save_path=path,
-        train_state_dict_load_path=path,
-    )
-    train(
-        resumed,
+def _resume(c):
+    return train(
+        c,
         device="cpu",
         reusable_config=False,
         load_object_function=partial(torch.load, weights_only=False),
     )
 
+
+@pytest.mark.parametrize("num_workers", [0, 2])
+def test_resume_continues_the_data_epochs(monkeypatch, tmp_path, num_workers):
+    loaders = _record_loaders(monkeypatch)
+    path = str(tmp_path / "checkpoint.pt")
+    c = _config(
+        epochs=2,
+        num_workers=num_workers,
+        train_state_dict_save_path=path,
+        train_state_dict_load_path=path,
+    )
+    run_epoch = train_module.train_or_evaluate_epoch
+
+    def stop_at_epoch_2(*args, epoch, **kwargs):  # as if the job ended there
+        if epoch == 2:
+            raise KeyboardInterrupt
+        return run_epoch(*args, epoch=epoch, **kwargs)
+
+    monkeypatch.setattr(train_module, "train_or_evaluate_epoch", stop_at_epoch_2)
+    train(c, device="cpu", reusable_config=False)
+    monkeypatch.setattr(train_module, "train_or_evaluate_epoch", run_epoch)
+    _resume(c)
+
     first_run, resumed_run = loaders[0], loaders[2]  # 1 and 3 are for validation
     # batch.step is step + 10000 * epoch of the data
     assert sorted(batch.step for batch in first_run.batches) == [10000, 10001]
     assert sorted(batch.step for batch in resumed_run.batches) == [20000, 20001]
+
+
+def test_resume_rejects_a_changed_config(tmp_path):
+    path = str(tmp_path / "checkpoint.pt")
+    c = _config(epochs=1, num_workers=0, train_state_dict_save_path=path)
+    train(c, device="cpu", reusable_config=False)
+
+    changed = replace(
+        c,
+        epochs=2,
+        optimizer=OptimizerConfig("adam", lr=1e-2),
+        train_state_dict_load_path=path,
+    )
+    with pytest.raises(ValueError, match=r"in: epochs, optimizer\.lr\. "):
+        _resume(changed)
+
+
+def test_resume_allows_other_paths_and_logging(tmp_path):
+    first_path, second_path = str(tmp_path / "first.pt"), str(tmp_path / "second.pt")
+    c = _config(epochs=1, num_workers=0, train_state_dict_save_path=first_path)
+    train(c, device="cpu", reusable_config=False)
+
+    resumed = replace(
+        c,
+        train_state_dict_save_path=second_path,
+        train_state_dict_load_path=first_path,
+        verbose=True,
+        progress_bar=True,
+        num_workers=1,
+    )
+    _resume(resumed)  # starts after the last epoch, so it trains no further
 
 
 def test_checkpoint_keeps_the_loss_scale(tmp_path):

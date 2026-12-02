@@ -5,6 +5,7 @@ import os
 import time
 import typing as tp
 from contextlib import nullcontext
+from copy import deepcopy
 from dataclasses import dataclass
 
 import torch
@@ -65,6 +66,20 @@ class MainConfig(base_config.BaseConfig):
     # Data loading
     dataloader_class: str | None = None
     num_workers: tp.Optional[int] = None
+
+
+# The fields of MainConfig that may differ from the config of the checkpoint when a
+# run resumes. All other fields must be equal.
+CONFIG_FIELDS_FREE_ON_RESUME = frozenset(
+    {
+        "train_state_dict_save_path",
+        "train_state_dict_load_path",
+        "verbose",
+        "progress_bar",
+        "tensorboard_path",
+        "num_workers",
+    }
+)
 
 
 def train(
@@ -237,6 +252,7 @@ def train(
             device,
             load_function=load_object_function,
             scaler=scaler,
+            config=c,
         )
         # The data loader and its dataset count the epochs themselves, and these
         # counts select the batch shapes and the worker seeds. Continue them
@@ -724,6 +740,38 @@ def should_load_checkpoint(
     )
 
 
+def config_differences(stored, current, path: str = "") -> list[str]:
+    """Return the paths of the entries in which two config dicts differ."""
+    if not (isinstance(stored, dict) and isinstance(current, dict)):
+        return [] if stored == current else [path]
+    differences = []
+    for key in sorted(stored.keys() | current.keys(), key=str):
+        key_path = f"{path}.{key}" if path else str(key)
+        if key not in stored or key not in current:
+            differences.append(key_path)
+        else:
+            differences += config_differences(stored[key], current[key], key_path)
+    return differences
+
+
+def check_resumed_config(stored: dict, config: MainConfig):
+    """Raise a ValueError if config differs from the stored config of a checkpoint
+    in a field that is not in CONFIG_FIELDS_FREE_ON_RESUME."""
+    # from_dict fills in the defaults of fields that the stored config lacks.
+    stored = MainConfig.from_dict(deepcopy(stored)).to_dict()
+    current = config.to_dict()
+    for field in CONFIG_FIELDS_FREE_ON_RESUME:
+        stored.pop(field, None)
+        current.pop(field, None)
+    differences = config_differences(stored, current)
+    if differences:
+        raise ValueError(
+            "The config differs from the config of the checkpoint in: "
+            f"{', '.join(differences)}. Resume with the config of the checkpoint, "
+            "or start a new run."
+        )
+
+
 def load_checkpoint(
     model,
     optimizer,
@@ -732,6 +780,7 @@ def load_checkpoint(
     device,
     load_function: tp.Callable | None = None,
     scaler: GradScaler | None = None,
+    config: MainConfig | None = None,  # if given, checked against the stored config
 ):
     print(f"Loading checkpoint from {train_state_dict_load_path}")
     if load_function is None:
@@ -739,6 +788,8 @@ def load_checkpoint(
     try:
         checkpoint = load_function(train_state_dict_load_path, map_location=device)
         if isinstance(checkpoint, dict) and "model_state_dict" in checkpoint:
+            if config is not None and "config" in checkpoint:
+                check_resumed_config(checkpoint["config"], config)
             # New format with model, optimizer state and epoch
             model.load_state_dict(checkpoint["model_state_dict"], strict=True)
             optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
