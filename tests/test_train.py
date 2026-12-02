@@ -1,6 +1,7 @@
 import contextlib
+import math
 import os
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import partial
 
 import pytest
@@ -255,6 +256,64 @@ def test_steps_with_nan_gradients_are_skipped(monkeypatch, capsys):
     for name, value in model.named_parameters():
         assert torch.equal(value, initial[name]), name
     assert "| skipped steps 2 " in capsys.readouterr().out
+
+
+@dataclass(frozen=True)
+class _NoTrainingRowsAtEvenSteps(BatchShapeSamplerConfig):
+    """Batch shapes without training rows at the even steps of an epoch."""
+
+    def sample_batch_shape(self, epoch: int, step: int):
+        shape = super().sample_batch_shape(epoch, step)
+        return replace(shape, single_eval_pos=0 if step % 2 == 0 else 3)
+
+
+class _CpuDistributedDataParallel(torch.nn.parallel.DistributedDataParallel):
+    """DistributedDataParallel for a CPU model.
+
+    train() passes the GPU of its rank as device_ids and output_device, which a
+    CPU model does not take. All other arguments go to DistributedDataParallel.
+    """
+
+    def __init__(self, module, device_ids=None, output_device=None, **kwargs):
+        super().__init__(module, **kwargs)
+
+
+def test_distributed_training_through_steps_without_training_rows(
+    monkeypatch, tmp_path
+):
+    """Without training rows the item attention weights get no gradient.
+
+    DistributedDataParallel, as train() builds it, must still accept the steps
+    after such a step. The run uses one process of the gloo backend on the CPU.
+    """
+
+    def init_single_process_group(device):
+        torch.distributed.init_process_group(
+            "gloo",
+            store=torch.distributed.FileStore(str(tmp_path / "store"), 1),
+            rank=0,
+            world_size=1,
+        )
+        return True, 0, "cpu"
+
+    monkeypatch.setattr(train_module, "init_dist", init_single_process_group)
+    monkeypatch.setattr(
+        torch.nn.parallel, "DistributedDataParallel", _CpuDistributedDataParallel
+    )
+    c = replace(
+        _config(epochs=2, num_workers=0),
+        batch_shape_sampler=_NoTrainingRowsAtEvenSteps(
+            batch_size=2, max_seq_len=6, max_num_features=2
+        ),
+    )
+    torch.manual_seed(0)
+    try:
+        result = train(c, device="cpu", reusable_config=False)
+    finally:
+        if torch.distributed.is_initialized():
+            torch.distributed.destroy_process_group()
+
+    assert math.isfinite(result["total_loss"])
 
 
 def test_loaders_use_the_config_seed(monkeypatch):

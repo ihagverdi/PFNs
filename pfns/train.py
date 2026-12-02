@@ -275,6 +275,9 @@ def train(
             device_ids=[rank],
             output_device=rank,
             broadcast_buffers=False,
+            # Without training rows (single_eval_pos=0) the item attention adds
+            # nothing, so its weights get no gradient in that step.
+            find_unused_parameters=True,
         )
 
     # check that everything uses up-to-date APIs
