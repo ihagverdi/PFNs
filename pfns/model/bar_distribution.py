@@ -602,15 +602,14 @@ class FullSupportBarDistribution(BarDistribution):
             nll_loss[ignore_loss_mask] = 0.0
 
         # TODO: Check with samuel whether to keep
-        self.losses_per_bucket += (
-            torch.scatter(
-                self.losses_per_bucket,
+        # Add each bucket's share of the mean loss of this call.
+        kept = ~ignore_loss_mask
+        if kept.any():
+            self.losses_per_bucket.index_add_(
                 0,
-                target_sample[~ignore_loss_mask].flatten(),
-                nll_loss[~ignore_loss_mask].flatten().detach(),
+                target_sample[kept],
+                nll_loss[kept].detach().to(self.losses_per_bucket.dtype) / kept.sum(),
             )
-            / target_sample[~ignore_loss_mask].numel()
-        )
 
         return nll_loss
 

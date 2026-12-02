@@ -409,3 +409,21 @@ def test_full_support_icdf_limits(probs):
     batch = torch.stack([logits, torch.zeros(6)])
     assert torch.isneginf(d.icdf(0.0, batch)).all()
     assert torch.isposinf(d.icdf(1.0, batch)).all()
+
+
+def test_full_support_losses_per_bucket_sums_losses():
+    dist = fs_dist()
+    torch.manual_seed(0)
+    logits = torch.randn(7, 3, dist.num_bars)
+    y = 2.0 * torch.randn(7, 3)
+    y[0, 0] = float("nan")  # ignored target
+    kept = ~torch.isnan(y)
+    bucket = dist.map_to_bucket_idx(y[kept]).clamp(0, dist.num_bars - 1)
+
+    expected = torch.zeros(dist.num_bars)
+    for _ in range(3):
+        nll = dist(logits, y)[kept]
+        for b in range(dist.num_bars):
+            expected[b] += nll[bucket == b].sum() / kept.sum()
+
+    assert torch.allclose(dist.losses_per_bucket, expected)
