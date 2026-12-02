@@ -266,6 +266,17 @@ class PerFeatureLayer(Module):
             )
 
         def attn_between_items(x: torch.Tensor) -> torch.Tensor:
+            if (
+                not single_eval_pos
+                and att_src is None
+                and not cache_trainset_representation
+            ):
+                # Test items attend only to training items. Without training items
+                # there is nothing to attend to, so this sublayer adds nothing:
+                # attending to the other test items would make them depend on
+                # each other.
+                return x
+
             transposed_rope_vals = (
                 rope_vals.transpose(1, 2) if rope_vals is not None else None
             )
