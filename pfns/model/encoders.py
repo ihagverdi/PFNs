@@ -488,7 +488,10 @@ class NanHandlingEncoderStep(SeqEncStep):
             single_eval_pos: The position to use for single evaluation.
             **kwargs: Additional keyword arguments (unused).
         """
-        self.feature_means_ = torch_nanmean(x[:single_eval_pos], axis=0)
+        # Infinite values are replaced as well, so they must not enter the mean.
+        self.feature_means_ = torch_nanmean(
+            x[:single_eval_pos], axis=0, include_inf=True
+        )
 
     def _transform(
         self,

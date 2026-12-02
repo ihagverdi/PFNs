@@ -1,7 +1,11 @@
 import pytest
 import torch
 from pfns.model.bar_distribution import BarDistributionConfig
-from pfns.model.encoders import VariableNumFeaturesEncoderStep
+from pfns.model.encoders import (
+    EncoderConfig,
+    NanHandlingEncoderStep,
+    VariableNumFeaturesEncoderStep,
+)
 from pfns.model.transformer_config import TransformerConfig
 
 
@@ -76,3 +80,27 @@ def test_variable_num_features_without_features():
     step = VariableNumFeaturesEncoderStep(num_features=2)
     out = step({"main": torch.zeros(5, 3, 0)}, single_eval_pos=3)["main"]
     assert torch.equal(out, torch.zeros(5, 3, 2))
+
+
+def test_nan_handling_replaces_infinite_values_by_the_finite_mean():
+    step = NanHandlingEncoderStep()
+    x = torch.tensor([[1.0], [float("inf")], [3.0], [float("-inf")], [float("nan")]])
+    state = step({"main": x}, single_eval_pos=4)
+    out, indicators = state["main"], state["nan_indicators"]
+
+    assert torch.equal(step.feature_means_, torch.tensor([2.0]))
+    assert torch.equal(out, torch.tensor([[1.0], [2.0], [3.0], [2.0], [2.0]]))
+    assert indicators.flatten().tolist() == [0.0, 2.0, 0.0, 4.0, -2.0]
+
+
+def test_infinite_training_target_gives_finite_predictions():
+    model = _model(encoder=EncoderConfig())
+    x = torch.randn(2, 8, 2)
+    y = torch.randn(2, 5)
+    y[1, 1] = float("inf")
+    y[1, 2] = float("-inf")
+
+    with torch.no_grad():
+        out = model(x=x, y=y)
+
+    assert torch.isfinite(out).all()
