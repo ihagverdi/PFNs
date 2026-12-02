@@ -1,0 +1,323 @@
+from dataclasses import replace
+from functools import partial
+
+import pytest
+import torch
+from pfns import train as train_module
+from pfns.batch_shape_sampler import BatchShapeSamplerConfig
+from pfns.model.bar_distribution import (
+    BarDistributionConfig,
+    FullSupportBarDistribution,
+)
+from pfns.model.transformer_config import TransformerConfig
+from pfns.optimizer import OptimizerConfig
+from pfns.priors.data_loading import StandardDataLoader
+from pfns.priors.prior import AdhocPriorConfig, Batch
+from pfns.train import compute_loss, load_checkpoint, MainConfig, save_checkpoint, train
+from pfns.utils import torch_nanmean
+from torch import nn
+from torch.amp import GradScaler
+
+
+def _get_batch(batch_size, seq_len, num_features, single_eval_pos, **kwargs):
+    x = torch.randn(batch_size, seq_len, num_features)
+    y = x.sum(-1)
+    return Batch(x=x, y=y, target_y=y)
+
+
+def _config(**kwargs):
+    return MainConfig(
+        priors=[AdhocPriorConfig(get_batch_methods=_get_batch)],
+        optimizer=OptimizerConfig("adam", lr=1e-3),
+        model=TransformerConfig(
+            criterion=BarDistributionConfig(
+                borders=torch.linspace(-3, 3, 11).tolist(), full_support=True
+            ),
+            emsize=16,
+            nhid=32,
+            nlayers=1,
+            nhead=2,
+        ),
+        batch_shape_sampler=BatchShapeSamplerConfig(
+            batch_size=2, max_seq_len=6, max_num_features=2
+        ),
+        steps_per_epoch=2,
+        train_mixed_precision=False,
+        verbose=False,
+        **kwargs,
+    )
+
+
+def _record_loaders(monkeypatch):
+    """Make train() use data loaders that record their batches."""
+    loaders = []
+
+    class RecordingLoader(StandardDataLoader):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.batches = []
+            loaders.append(self)
+
+        def __iter__(self):
+            for batch in super().__iter__():
+                self.batches.append(batch)
+                yield batch
+
+    monkeypatch.setattr(
+        train_module.data_loading, "StandardDataLoader", RecordingLoader
+    )
+    return loaders
+
+
+def test_compute_loss_cross_entropy():
+    torch.manual_seed(0)
+    output = torch.randn(2, 4, 3)
+    targets = torch.randint(0, 3, (2, 4)).float()
+    criterion = nn.CrossEntropyLoss(weight=torch.ones(3), reduction="none")
+
+    loss, nan_share = compute_loss(
+        output, targets.clone(), criterion, n_targets_per_input=1, x_only_mode=False
+    )
+
+    expected = nn.functional.cross_entropy(
+        output.reshape(-1, 3), targets.long().flatten()
+    )
+    assert torch.allclose(loss, expected)
+    assert nan_share == 0.0
+
+
+def test_compute_loss_gaussian_nll():
+    torch.manual_seed(0)
+    output = torch.randn(2, 4, 2)
+    targets = torch.randn(2, 4)
+    criterion = nn.GaussianNLLLoss(reduction="none")
+
+    loss, nan_share = compute_loss(
+        output, targets.clone(), criterion, n_targets_per_input=1, x_only_mode=False
+    )
+
+    expected = nn.functional.gaussian_nll_loss(
+        output[..., 0], targets, output[..., 1].abs()
+    )
+    assert torch.allclose(loss, expected)
+    assert nan_share == 0.0
+
+
+def _bar_distribution_losses(nan_positions):
+    torch.manual_seed(0)
+    criterion = FullSupportBarDistribution(torch.linspace(-3, 3, 11))
+    output = torch.randn(2, 4, 10)
+    targets = torch.randn(2, 4)
+    for position in nan_positions:
+        targets[position] = float("nan")
+    loss, nan_share = compute_loss(
+        output, targets.clone(), criterion, n_targets_per_input=1, x_only_mode=False
+    )
+    # The per-target losses in the shapes that compute_loss uses: (2, 4, 1).
+    return loss, nan_share, criterion(output.unsqueeze(2), targets[..., None, None])
+
+
+def test_compute_loss_averages_over_targets_that_are_not_nan():
+    loss, nan_share, losses = _bar_distribution_losses([(0, 0), (0, 1)])
+
+    expected = (losses[0, 2:].mean() + losses[1].mean()) / 2
+    assert torch.allclose(loss, expected)
+    assert nan_share == 0.0
+
+
+def test_compute_loss_ignores_sequences_without_targets():
+    loss, nan_share, losses = _bar_distribution_losses([(0, slice(None))])
+
+    assert torch.allclose(loss, losses[1].mean())
+    assert nan_share == 0.5
+
+
+def test_compute_loss_without_nan_targets_is_unchanged():
+    loss, nan_share, losses = _bar_distribution_losses([])
+
+    # The formula of compute_loss before NaN targets were excluded.
+    assert torch.equal(loss, torch_nanmean(losses.mean(-1).mean(1)))
+    assert nan_share == 0.0
+
+
+def test_compute_loss_mse_ignores_nan_targets():
+    torch.manual_seed(0)
+    output = torch.randn(2, 4, 1)
+    targets = torch.randn(2, 4)
+    targets[0, 0] = float("nan")
+    criterion = nn.MSELoss(reduction="none")
+
+    loss, _ = compute_loss(
+        output, targets.clone(), criterion, n_targets_per_input=1, x_only_mode=False
+    )
+
+    errors = (output[..., 0] - targets) ** 2
+    expected = (errors[0, 1:].mean() + errors[1].mean()) / 2
+    assert torch.allclose(loss, expected)
+
+
+def test_validation_batches_differ_from_training_batches(monkeypatch):
+    loaders = _record_loaders(monkeypatch)
+    c = _config(epochs=1, validation_period=1, num_workers=2)
+    train(c, device="cpu", reusable_config=False)
+
+    train_loader, test_loader = loaders
+    assert len(train_loader.batches) == len(test_loader.batches) == 2
+    for train_batch, test_batch in zip(train_loader.batches, test_loader.batches):
+        assert not torch.equal(train_batch.x, test_batch.x)
+
+
+@pytest.mark.parametrize("num_workers", [0, 2])
+def test_each_validation_uses_the_same_batches(monkeypatch, num_workers):
+    loaders = _record_loaders(monkeypatch)
+    c = _config(epochs=2, validation_period=1, num_workers=num_workers)
+    train(c, device="cpu", reusable_config=False)
+
+    test_batches = loaders[1].batches
+    assert len(test_batches) == 4  # two validations of two steps
+    for first, second in zip(test_batches[:2], test_batches[2:]):
+        assert torch.equal(first.x, second.x)
+        assert torch.equal(first.y, second.y)
+
+
+def test_validation_keeps_the_training_batches(monkeypatch):
+    def training_batches(validation_period):
+        loaders = _record_loaders(monkeypatch)
+        torch.manual_seed(0)
+        c = _config(epochs=2, validation_period=validation_period, num_workers=0)
+        train(c, device="cpu", reusable_config=False)
+        return loaders[0].batches
+
+    with_validation, without_validation = training_batches(1), training_batches(None)
+    assert len(with_validation) == len(without_validation) == 4
+    for first, second in zip(with_validation, without_validation):
+        assert torch.equal(first.x, second.x)
+
+
+def test_steps_with_nan_gradients_are_skipped(monkeypatch, capsys):
+    def nan_loss(*args, **kwargs):
+        loss, nan_share = compute_loss(*args, **kwargs)
+        return loss * float("nan"), nan_share
+
+    monkeypatch.setattr(train_module, "compute_loss", nan_loss)
+    c = replace(_config(epochs=1, num_workers=0), verbose=True)
+    torch.manual_seed(0)
+    initial = dict(c.model.create_model().named_parameters())
+    torch.manual_seed(0)
+    model = train(c, device="cpu", reusable_config=False)["model"]
+
+    for name, value in model.named_parameters():
+        assert torch.equal(value, initial[name]), name
+    assert "| skipped steps 2 " in capsys.readouterr().out
+
+
+def test_loaders_use_the_config_seed(monkeypatch):
+    loaders = _record_loaders(monkeypatch)
+    c = _config(epochs=1, validation_period=1, num_workers=0)
+    train(c, device="cpu", reusable_config=False)
+
+    assert len(loaders) == 2
+    assert all(loader.seed == c.batch_shape_sampler.seed for loader in loaders)
+
+
+def _resume(c):
+    return train(
+        c,
+        device="cpu",
+        reusable_config=False,
+        load_object_function=partial(torch.load, weights_only=False),
+    )
+
+
+@pytest.mark.parametrize("num_workers", [0, 2])
+def test_resume_continues_the_data_epochs(monkeypatch, tmp_path, num_workers):
+    loaders = _record_loaders(monkeypatch)
+    path = str(tmp_path / "checkpoint.pt")
+    c = _config(
+        epochs=2,
+        num_workers=num_workers,
+        train_state_dict_save_path=path,
+        train_state_dict_load_path=path,
+    )
+    run_epoch = train_module.train_or_evaluate_epoch
+
+    def stop_at_epoch_2(*args, epoch, **kwargs):  # as if the job ended there
+        if epoch == 2:
+            raise KeyboardInterrupt
+        return run_epoch(*args, epoch=epoch, **kwargs)
+
+    monkeypatch.setattr(train_module, "train_or_evaluate_epoch", stop_at_epoch_2)
+    train(c, device="cpu", reusable_config=False)
+    monkeypatch.setattr(train_module, "train_or_evaluate_epoch", run_epoch)
+    _resume(c)
+
+    first_run, resumed_run = loaders[0], loaders[2]  # 1 and 3 are for validation
+    # batch.step is step + 10000 * epoch of the data
+    assert sorted(batch.step for batch in first_run.batches) == [10000, 10001]
+    assert sorted(batch.step for batch in resumed_run.batches) == [20000, 20001]
+
+
+def test_resume_rejects_a_changed_config(tmp_path):
+    path = str(tmp_path / "checkpoint.pt")
+    c = _config(epochs=1, num_workers=0, train_state_dict_save_path=path)
+    train(c, device="cpu", reusable_config=False)
+
+    changed = replace(
+        c,
+        epochs=2,
+        optimizer=OptimizerConfig("adam", lr=1e-2),
+        train_state_dict_load_path=path,
+    )
+    with pytest.raises(ValueError, match=r"in: epochs, optimizer\.lr\. "):
+        _resume(changed)
+
+
+def test_resume_allows_other_paths_and_logging(tmp_path):
+    first_path, second_path = str(tmp_path / "first.pt"), str(tmp_path / "second.pt")
+    c = _config(epochs=1, num_workers=0, train_state_dict_save_path=first_path)
+    train(c, device="cpu", reusable_config=False)
+
+    resumed = replace(
+        c,
+        train_state_dict_save_path=second_path,
+        train_state_dict_load_path=first_path,
+        verbose=True,
+        progress_bar=True,
+        num_workers=1,
+    )
+    _resume(resumed)  # starts after the last epoch, so it trains no further
+
+
+def test_checkpoint_keeps_the_loss_scale(tmp_path):
+    c = _config(epochs=1)
+    path = str(tmp_path / "checkpoint.pt")
+    model = c.model.create_model()
+    optimizer = c.optimizer.create_optimizer(model.parameters())
+    scaler = GradScaler("cpu")
+    scaler.scale(torch.tensor(1.0))  # creates the scale
+    scaler.update(new_scale=8.0)
+    save_checkpoint(model, optimizer, path, epoch=1, config=c, scaler=scaler)
+
+    model = c.model.create_model()
+    optimizer = c.optimizer.create_optimizer(model.parameters())
+    resumed_scaler = GradScaler("cpu")
+    load_checkpoint(
+        model,
+        optimizer,
+        None,
+        path,
+        "cpu",
+        load_function=partial(torch.load, weights_only=False),
+        scaler=resumed_scaler,
+    )
+
+    assert resumed_scaler.get_scale() == 8.0
+
+
+def test_checkpoint_in_the_working_directory(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    c = _config(epochs=1)
+    model = c.model.create_model()
+    optimizer = c.optimizer.create_optimizer(model.parameters())
+    save_checkpoint(model, optimizer, "checkpoint.pt", epoch=1, config=c)
+    assert (tmp_path / "checkpoint.pt").exists()

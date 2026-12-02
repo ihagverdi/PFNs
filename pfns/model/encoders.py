@@ -346,7 +346,9 @@ class SeqEncStep(nn.Module):
             The updated state dictionary with the output tensors assigned to the output keys.
         """
         args = [state[in_key] for in_key in self.in_keys]
-        if hasattr(self, "_fit"):
+        # SeqEncStep defines all three methods, so check which ones the subclass
+        # implements.
+        if type(self)._fit is not SeqEncStep._fit:
             if kwargs["single_eval_pos"] or not cache_trainset_representation:
                 self._fit(*args, **kwargs)
             out = self._transform(*args, **kwargs)
@@ -488,7 +490,10 @@ class NanHandlingEncoderStep(SeqEncStep):
             single_eval_pos: The position to use for single evaluation.
             **kwargs: Additional keyword arguments (unused).
         """
-        self.feature_means_ = torch_nanmean(x[:single_eval_pos], axis=0)
+        # Infinite values are replaced as well, so they must not enter the mean.
+        self.feature_means_ = torch_nanmean(
+            x[:single_eval_pos], axis=0, include_inf=True
+        )
 
     def _transform(
         self,
@@ -552,18 +557,27 @@ class VariableNumFeaturesEncoderStep(SeqEncStep):
         self.normalize_by_sqrt = normalize_by_sqrt
         self.number_of_used_features_ = None
 
-    def _fit(self, x: torch.Tensor, **kwargs: Any) -> None:
+    def _fit(
+        self, x: torch.Tensor, single_eval_pos: int | None = None, **kwargs: Any
+    ) -> None:
         """Compute the number of used features on the training set.
 
+        A feature is used if its value varies within the training rows. With fewer
+        than two training rows, no feature can be seen to vary, so all features
+        count as used.
+
         Args:
-            x: The input tensor.
+            x: The input tensor of shape (seq_len, batch_size, num_features).
+            single_eval_pos: The number of training rows at the start of x.
             **kwargs: Additional keyword arguments (unused).
         """
-        sel = (x[1:] == x[0]).sum(0) != (x.shape[0] - 1)
-        self.number_of_used_features_ = torch.clip(
-            sel.sum(-1).unsqueeze(-1),
-            min=1,
-        ).cpu()
+        train_x = x[:single_eval_pos]
+        if train_x.shape[0] < 2:
+            used = torch.full((x.shape[1], 1), x.shape[2], device=x.device)
+        else:
+            sel = (train_x[1:] == train_x[0]).sum(0) != (train_x.shape[0] - 1)
+            used = sel.sum(-1).unsqueeze(-1)
+        self.number_of_used_features_ = torch.clip(used, min=1).cpu()
 
     def _transform(self, x: torch.Tensor, **kwargs: Any) -> tuple[torch.Tensor]:
         """Transform the input tensor to have a fixed number of features.
@@ -576,12 +590,14 @@ class VariableNumFeaturesEncoderStep(SeqEncStep):
             A tuple containing the transformed tensor of shape (seq_len, batch_size, num_features).
         """
         if x.shape[2] == 0:
-            return torch.zeros(
-                x.shape[0],
-                x.shape[1],
-                self.num_features,
-                device=x.device,
-                dtype=x.dtype,
+            return (
+                torch.zeros(
+                    x.shape[0],
+                    x.shape[1],
+                    self.num_features,
+                    device=x.device,
+                    dtype=x.dtype,
+                ),
             )
         if self.normalize_by_used_features:
             if self.normalize_by_sqrt:
@@ -652,6 +668,21 @@ class InputNormalizationEncoderStep(SeqEncStep):
             **kwargs: Additional keyword arguments (unused).
         """
         normalize_position = single_eval_pos if self.normalize_on_train_only else -1
+        if self.normalize_on_train_only and not single_eval_pos:
+            # Without training rows there are no statistics. The helpers would use
+            # all rows for normalize_positions=0, i.e. the test rows, so keep the
+            # input as it is instead.
+            stats_kwargs = dict(size=x.shape[1:], device=x.device, dtype=x.dtype)
+            self.lower_for_outlier_removal = torch.full(
+                fill_value=-torch.inf, **stats_kwargs
+            )
+            self.upper_for_outlier_removal = torch.full(
+                fill_value=torch.inf, **stats_kwargs
+            )
+            self.mean_for_normalization = torch.zeros(**stats_kwargs)
+            self.std_for_normalization = torch.ones(**stats_kwargs)
+            return
+
         if self.remove_outliers:
             (
                 x,
@@ -886,6 +917,10 @@ def remove_outliers(
         )
         cut_off = data_std * n_sigma
         lower, upper = data_mean - cut_off, data_mean + cut_off
+        # The std of fewer than two values is NaN, and NaN bounds would turn all of
+        # X into NaN. There is no spread to judge outliers by, so do not clip.
+        lower = torch.where(torch.isnan(lower), -torch.inf, lower)
+        upper = torch.where(torch.isnan(upper), torch.inf, upper)
 
     X = torch.maximum(-torch.log(1 + torch.abs(X)) + lower, X)
     X = torch.minimum(torch.log(1 + torch.abs(X)) + upper, X)

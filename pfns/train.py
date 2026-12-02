@@ -5,6 +5,7 @@ import os
 import time
 import typing as tp
 from contextlib import nullcontext
+from copy import deepcopy
 from dataclasses import dataclass
 
 import torch
@@ -65,6 +66,20 @@ class MainConfig(base_config.BaseConfig):
     # Data loading
     dataloader_class: str | None = None
     num_workers: tp.Optional[int] = None
+
+
+# The fields of MainConfig that may differ from the config of the checkpoint when a
+# run resumes. All other fields must be equal.
+CONFIG_FIELDS_FREE_ON_RESUME = frozenset(
+    {
+        "train_state_dict_save_path",
+        "train_state_dict_load_path",
+        "verbose",
+        "progress_bar",
+        "tensorboard_path",
+        "num_workers",
+    }
+)
 
 
 def train(
@@ -152,17 +167,35 @@ def train(
         device=device,  # Pass the torch device object
         n_targets_per_input=c.n_targets_per_input,
         persistent_workers=True,  # can have persistent workers, as the dataset is counting the epochs itself here
+        seed=c.batch_shape_sampler.seed,
         **current_extra_prior_kwargs_dict,
     )
 
+    validation_epoch = 1
     test_data_loader = actual_dataloader_class(
         get_batch_method=test_get_batch_method_instance,  # Use the constructed/resolved instance
         batch_shape_sampler_function=c.batch_shape_sampler.sample_batch_shape,
         num_steps=c.steps_per_epoch,
         device=device,  # Pass the torch device object
         n_targets_per_input=c.n_targets_per_input,
-        persistent_workers=False,  # can't have persistent workers, otherwise the epoch count is not updated
+        persistent_workers=False,  # the workers start again for each validation
+        # without an offset, its workers would draw the training batches when
+        # test_priors is None
+        seed_offset=data_loading.VALIDATION_SEED_OFFSET,
+        seed=c.batch_shape_sampler.seed,
+        # each validation uses the batches of this epoch
+        fixed_epoch=validation_epoch,
         **current_extra_prior_kwargs_dict,
+    )
+    # Validation draws its random numbers in the main process from this seed and
+    # restores the random state after it. Without workers, it thus draws the same
+    # batches each time and leaves the training batches as they are.
+    validation_seed = data_loading.worker_seed(
+        c.batch_shape_sampler.seed,
+        data_loading.VALIDATION_SEED_OFFSET,
+        rank,
+        epoch=validation_epoch,
+        worker_id=0,
     )
 
     assert (
@@ -207,6 +240,8 @@ def train(
 
     start_epoch = 1  # Default start epoch
 
+    scaler = GradScaler() if c.train_mixed_precision else None
+
     if should_load_checkpoint(c, check_path_exists_function=check_path_exists_function):
         # load_checkpoint needs the scheduler instance, not the factory
         start_epoch = load_checkpoint(  # load_checkpoint might return start_epoch
@@ -216,7 +251,14 @@ def train(
             c.train_state_dict_load_path,
             device,
             load_function=load_object_function,
+            scaler=scaler,
+            config=c,
         )
+        # The data loader and its dataset count the epochs themselves, and these
+        # counts select the batch shapes and the worker seeds. Continue them
+        # instead of starting the data again at epoch 1.
+        data_loader.epoch_count = start_epoch - 1  # __iter__ adds 1
+        data_loader.dataset.epoch_count = start_epoch
     else:
         print(
             f"Checkpoint file {c.train_state_dict_load_path} not found or load/save paths are identical and file doesn't exist. Starting from scratch."
@@ -234,8 +276,6 @@ def train(
             output_device=rank,
             broadcast_buffers=False,
         )
-
-    scaler = GradScaler() if c.train_mixed_precision else None
 
     # check that everything uses up-to-date APIs
     utils.check_compatibility(data_loader)
@@ -274,10 +314,7 @@ def train(
                 or (epoch == c.epochs)
                 or (epoch == 1)
             ):
-                with torch.no_grad():
-                    test_data_loader.epoch_count = (
-                        epoch - 1
-                    )  # -1 because the data_loader.__iter__ increases before the epoch
+                with torch.no_grad(), utils.fixed_random_state(validation_seed):
                     val_epoch_result = train_or_evaluate_epoch(
                         c=c,
                         model=model,
@@ -321,6 +358,11 @@ def train(
                     + f"| max gpu mem {f'{max_gpu_mem_gb:.1f}' if max_gpu_mem_gb is not None else 'N/A'} GiB "
                     + f"| gpu utilization {f'{gpu_utilization:.1f}' if gpu_utilization is not None else 'N/A'} %"
                     + f"| nan share {epoch_result.nan_share:5.2f} ignore share (for classification tasks) {epoch_result.ignore_share:5.4f} "
+                    + (
+                        f"| skipped steps {epoch_result.skipped_steps} "
+                        if epoch_result.skipped_steps
+                        else ""
+                    )
                 )
                 print("-" * 89)
 
@@ -334,6 +376,9 @@ def train(
                     "epoch/forward_time", epoch_result.forward_time, epoch
                 )
                 writer.add_scalar("epoch/nan_share", epoch_result.nan_share, epoch)
+                writer.add_scalar(
+                    "epoch/skipped_steps", epoch_result.skipped_steps, epoch
+                )
                 writer.add_scalar(
                     "epoch/ignore_share", epoch_result.ignore_share, epoch
                 )
@@ -366,6 +411,7 @@ def train(
                     epoch,
                     config=c,
                     save_function=save_object_function,
+                    scaler=scaler,
                 )
 
     except KeyboardInterrupt:
@@ -529,7 +575,7 @@ def train_or_evaluate_epoch(
                     )
 
                     # todo i should run metrics on this
-                    torch.nn.utils.clip_grad_norm_(
+                    grad_norm = torch.nn.utils.clip_grad_norm_(
                         model.parameters(), 1.0
                     )  # noop if no grads available
 
@@ -554,8 +600,12 @@ def train_or_evaluate_epoch(
                         if scaler:
                             scaler.step(optimizer)
                             scaler.update()
-                        else:
+                        elif torch.isfinite(grad_norm):
                             optimizer.step()
+                        else:
+                            # An inf or NaN gradient would make the weights NaN.
+                            # The GradScaler skips such steps in the same way.
+                            metrics.skipped_steps += 1
                         optimizer.zero_grad()
 
                 step_time = time.time() - before_forward
@@ -612,8 +662,12 @@ def compute_loss(
         criterion: The criterion to use.
         n_targets_per_input: The number of targets per input.
 
+    Targets that are NaN carry no loss: each sequence is averaged over its other
+    targets, and a sequence without any such target counts as NaN.
+
     Returns:
-        The losses, shape (batch_size, num_eval_positions)
+        The mean of the sequence losses that are not NaN, and the share of sequences
+        whose loss is NaN.
     """
     if (
         len(output.shape) == 3
@@ -636,6 +690,9 @@ def compute_loss(
         "1 dimension in the target."
     )
 
+    # Note the NaN targets before the branches below replace them by -100.
+    nan_targets = torch.isnan(targets)
+
     if isinstance(criterion, nn.GaussianNLLLoss):
         assert (
             output.shape[-1] == 2
@@ -648,6 +705,7 @@ def compute_loss(
             targets.flatten(),
             var=var_pred.flatten(),
         )
+        losses = losses.view(*targets.shape)
     elif isinstance(criterion, (nn.MSELoss, nn.BCEWithLogitsLoss)):
         targets[torch.isnan(targets)] = -100
         losses = criterion(output.flatten(), targets.flatten())
@@ -658,19 +716,23 @@ def compute_loss(
             output.reshape(-1, len(criterion.weight)),
             targets.long().flatten(),
         )
+        losses = losses.view(*targets.shape)
     else:
         losses = criterion(output, targets.unsqueeze(-1))
     # mean over the last dimension (either features or target repetitions)
     if x_only_mode:
-        loss = losses[~torch.isnan(targets)].mean()
+        loss = losses[~nan_targets].mean()
         nan_share = torch.tensor(0.0)
     else:
-        losses = losses.mean(-1)
-
+        # Average each sequence over its targets that are not NaN, instead of
+        # counting NaN targets as zero losses. The factor is exactly 1 without NaN
+        # targets. A NaN loss of another target still makes its sequence NaN, and
+        # torch_nanmean ignores that sequence.
+        losses = torch.where(nan_targets, torch.zeros_like(losses), losses)
+        num_valid_targets = (~nan_targets).flatten(1).sum(1)
+        valid_factor = (nan_targets[0].numel() / num_valid_targets).to(losses.dtype)
         loss, nan_share = utils.torch_nanmean(
-            losses.mean(
-                1
-            ),  # loss per sequence without nanmean, if any loss in a sequence is nan, the whole sequence is ignored
+            losses.mean(-1).mean(1) * valid_factor,
             return_nanshare=True,
         )  # loss and nan_share are both scalar tensors
 
@@ -690,6 +752,38 @@ def should_load_checkpoint(
     )
 
 
+def config_differences(stored, current, path: str = "") -> list[str]:
+    """Return the paths of the entries in which two config dicts differ."""
+    if not (isinstance(stored, dict) and isinstance(current, dict)):
+        return [] if stored == current else [path]
+    differences = []
+    for key in sorted(stored.keys() | current.keys(), key=str):
+        key_path = f"{path}.{key}" if path else str(key)
+        if key not in stored or key not in current:
+            differences.append(key_path)
+        else:
+            differences += config_differences(stored[key], current[key], key_path)
+    return differences
+
+
+def check_resumed_config(stored: dict, config: MainConfig):
+    """Raise a ValueError if config differs from the stored config of a checkpoint
+    in a field that is not in CONFIG_FIELDS_FREE_ON_RESUME."""
+    # from_dict fills in the defaults of fields that the stored config lacks.
+    stored = MainConfig.from_dict(deepcopy(stored)).to_dict()
+    current = config.to_dict()
+    for field in CONFIG_FIELDS_FREE_ON_RESUME:
+        stored.pop(field, None)
+        current.pop(field, None)
+    differences = config_differences(stored, current)
+    if differences:
+        raise ValueError(
+            "The config differs from the config of the checkpoint in: "
+            f"{', '.join(differences)}. Resume with the config of the checkpoint, "
+            "or start a new run."
+        )
+
+
 def load_checkpoint(
     model,
     optimizer,
@@ -697,6 +791,8 @@ def load_checkpoint(
     train_state_dict_load_path,
     device,
     load_function: tp.Callable | None = None,
+    scaler: GradScaler | None = None,
+    config: MainConfig | None = None,  # if given, checked against the stored config
 ):
     print(f"Loading checkpoint from {train_state_dict_load_path}")
     if load_function is None:
@@ -704,9 +800,15 @@ def load_checkpoint(
     try:
         checkpoint = load_function(train_state_dict_load_path, map_location=device)
         if isinstance(checkpoint, dict) and "model_state_dict" in checkpoint:
+            if config is not None and "config" in checkpoint:
+                check_resumed_config(checkpoint["config"], config)
             # New format with model, optimizer state and epoch
             model.load_state_dict(checkpoint["model_state_dict"], strict=True)
             optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+            # The loss scale of mixed precision training. Older checkpoints and
+            # disabled scalers have no state.
+            if scaler is not None and checkpoint.get("scaler_state_dict"):
+                scaler.load_state_dict(checkpoint["scaler_state_dict"])
             start_epoch = checkpoint["epoch"] + 1
             print(f"Resuming from epoch {start_epoch}")
             # Fast-forward the scheduler to the correct epoch
@@ -737,6 +839,7 @@ def save_checkpoint(
     epoch,
     config: MainConfig,
     save_function: tp.Callable | None = None,
+    scaler: GradScaler | None = None,
 ):
     set_model_to(model, optimizer, "eval")
     save_model = (
@@ -753,8 +856,12 @@ def save_checkpoint(
             "epoch": epoch,
             "config": config.to_dict(),
         }
+        if scaler is not None:
+            checkpoint["scaler_state_dict"] = scaler.state_dict()
         if save_function is None:
-            os.makedirs(os.path.dirname(train_state_dict_save_path), exist_ok=True)
+            directory = os.path.dirname(train_state_dict_save_path)
+            if directory:  # empty for a file in the working directory
+                os.makedirs(directory, exist_ok=True)
             save_function = torch.save
         save_function(checkpoint, train_state_dict_save_path)
     except Exception as e:

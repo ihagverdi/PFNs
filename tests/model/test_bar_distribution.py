@@ -409,3 +409,44 @@ def test_full_support_icdf_limits(probs):
     batch = torch.stack([logits, torch.zeros(6)])
     assert torch.isneginf(d.icdf(0.0, batch)).all()
     assert torch.isposinf(d.icdf(1.0, batch)).all()
+
+
+def test_full_support_losses_per_bucket_sums_losses():
+    dist = fs_dist()
+    torch.manual_seed(0)
+    logits = torch.randn(7, 3, dist.num_bars)
+    y = 2.0 * torch.randn(7, 3)
+    y[0, 0] = float("nan")  # ignored target
+    kept = ~torch.isnan(y)
+    bucket = dist.map_to_bucket_idx(y[kept]).clamp(0, dist.num_bars - 1)
+
+    expected = torch.zeros(dist.num_bars)
+    for _ in range(3):
+        nll = dist(logits, y)[kept]
+        for b in range(dist.num_bars):
+            expected[b] += nll[bucket == b].sum() / kept.sum()
+
+    assert torch.allclose(dist.losses_per_bucket, expected)
+
+
+def test_bucket_borders_cover_all_ys():
+    ys = torch.arange(10.0)[torch.randperm(10)]  # 10 ys for 3 buckets
+    borders = bar_distribution.get_bucket_borders(3, ys=ys)
+    assert borders.tolist() == [0.0, 2.5, 5.5, 9.0]
+
+    torch.manual_seed(0)
+    ys = torch.randn(1003)
+    borders = bar_distribution.get_bucket_borders(10, ys=ys)
+    assert borders[0] == ys.min() and borders[-1] == ys.max()
+
+
+def test_widened_bucket_borders_cover_ys_and_keep_inner_borders():
+    torch.manual_seed(0)
+    ys = 5.0 + torch.rand(1000)  # all ys in (5, 6)
+    borders = bar_distribution.get_bucket_borders(10, ys=ys)
+    widened = bar_distribution.get_bucket_borders(10, ys=ys, widen_borders_factor=1.2)
+
+    assert torch.equal(widened[1:-1], borders[1:-1])
+    width = borders[-1] - borders[0]
+    assert widened[0].item() == approx((borders[0] - 0.1 * width).item())
+    assert widened[-1].item() == approx((borders[-1] + 0.1 * width).item())

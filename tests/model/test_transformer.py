@@ -692,3 +692,102 @@ def test_transformer_overfit(attention_between_features):
                     print("Successfully overfit the data!")
                     return
     raise Exception("Failed to overfit the data.")
+
+
+def test_layer_dropout_only_in_training():
+    torch.manual_seed(0)
+    model = TableTransformer(
+        ninp=16,
+        nhead=2,
+        nhid=32,
+        nlayers=4,
+        zero_init=False,
+        min_num_layers_layer_dropout=1,
+        decoder_dict={"standard": (None, 3)},
+    )
+    x = torch.randn(2, 6, 2)
+    y = torch.randn(2, 4)
+
+    model.eval()
+    rng_state = torch.get_rng_state()
+    with torch.no_grad():
+        outputs = [model(x=x, y=y) for _ in range(8)]
+    assert torch.equal(torch.get_rng_state(), rng_state)
+    for output in outputs[1:]:
+        assert torch.equal(output, outputs[0])
+
+    model.transformer_layers.min_num_layers_layer_dropout = 4  # no layer dropout
+    with torch.no_grad():
+        assert torch.equal(model(x=x, y=y), outputs[0])
+
+    model.transformer_layers.min_num_layers_layer_dropout = 1
+    model.train()
+    with torch.no_grad():
+        train_outputs = [model(x=x, y=y) for _ in range(8)]
+    assert any(not torch.equal(o, train_outputs[0]) for o in train_outputs[1:])
+
+
+@pytest.mark.parametrize("y_shape", [(0, 3), (0, 3, 1)])
+def test_sequence_first_without_training_rows(y_shape):
+    torch.manual_seed(0)
+    model = TableTransformer(
+        ninp=16,
+        nhead=2,
+        nhid=32,
+        nlayers=2,
+        zero_init=False,
+        batch_first=False,
+        decoder_dict={"standard": (None, 3)},
+    ).eval()
+    x = torch.randn(4, 3, 2)  # (seq_len, batch_size, num_features)
+
+    with torch.no_grad():
+        output = model(x=x, y=torch.zeros(y_shape))
+        model.batch_first = True
+        reference = model(x=x.transpose(0, 1), y=torch.zeros(3, 0))
+
+    assert output.shape == (4, 3, 3)
+    assert torch.allclose(output, reference.transpose(0, 1))
+
+
+class _FakeCudaGenerators:
+    """The random states of two CUDA devices, one byte each."""
+
+    def __init__(self):
+        self.states = [torch.tensor([10], dtype=torch.uint8)] * 2
+
+    def get_rng_state(self, device="cuda"):
+        return self.states[torch.device(device).index or 0]
+
+    def set_rng_state(self, state, device="cuda"):
+        self.states[torch.device(device).index or 0] = state
+
+    def get_rng_state_all(self):
+        return list(self.states)
+
+    def set_rng_state_all(self, states):
+        self.states = list(states)
+
+
+def test_isolate_torch_rng_restores_every_cuda_device(monkeypatch):
+    cuda = _FakeCudaGenerators()
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    # The former code used the functions of one device, the fix those of all.
+    for name in [
+        "get_rng_state",
+        "set_rng_state",
+        "get_rng_state_all",
+        "set_rng_state_all",
+    ]:
+        monkeypatch.setattr(torch.cuda, name, getattr(cuda, name))
+
+    def manual_seed(seed):  # seeds the CPU and every CUDA device, as torch does
+        torch.random.default_generator.manual_seed(seed)
+        cuda.states = [torch.tensor([seed], dtype=torch.uint8)] * 2
+
+    monkeypatch.setattr(torch, "manual_seed", manual_seed)
+
+    with isolate_torch_rng(seed=123, device=torch.device("cuda:0")):
+        assert [state.item() for state in cuda.states] == [123, 123]
+
+    assert [state.item() for state in cuda.states] == [10, 10]

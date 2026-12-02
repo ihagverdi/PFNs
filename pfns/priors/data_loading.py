@@ -1,4 +1,3 @@
-import math
 import os
 import random
 from copy import deepcopy
@@ -15,7 +14,26 @@ from torch.utils.data import DataLoader, IterableDataset
 from typing_extensions import override
 
 
-def worker_init_fn(worker_id: int, epoch: int):
+# Seed offset for validation data loaders, so that their workers do not draw the
+# batches of the training workers.
+VALIDATION_SEED_OFFSET = 2**31
+
+
+def worker_seed(
+    seed: int, seed_offset: int, rank: int, epoch: int, worker_id: int
+) -> int:
+    """Return the 64-bit seed of one data worker.
+
+    A string seed is hashed, so that the seeds of different runs, workers, ranks,
+    epochs and offsets do not collide, as a sum such as worker_id + 100 * rank
+    does beyond 100 workers.
+    """
+    return random.Random(
+        f"{seed}-{seed_offset}-{rank}-{epoch}-{worker_id}"
+    ).getrandbits(64)
+
+
+def worker_init_fn(worker_id: int, epoch: int, seed_offset: int = 0, seed: int = 0):
     print(f"worker_init_fn {worker_id=} {epoch=}")
 
     # make sure each worker does not multi-thread
@@ -28,14 +46,13 @@ def worker_init_fn(worker_id: int, epoch: int):
     else:
         rank = 0
 
-    worker_seed = worker_id
-    seed = worker_seed + rank * 100 + epoch * 10000
+    seed = worker_seed(seed, seed_offset, rank, epoch, worker_id)
 
     torch.manual_seed(seed)
     # No need to seed cuda in worker_init_fn if data loading is CPU-only
     # torch.cuda.manual_seed(seed)
     # torch.cuda.manual_seed_all(seed)
-    np.random.seed(seed)
+    np.random.seed([seed & 0xFFFFFFFF, seed >> 32])  # takes 32-bit words
     random.seed(seed)  # Also seed Python's random module if used
 
     worker_info = torch.utils.data.get_worker_info()
@@ -64,18 +81,18 @@ class _BatchedIterableDataset(IterableDataset[Batch]):
         # Extract necessary parameters from stored kwargs for clarity
         worker_info = torch.utils.data.get_worker_info()
         if worker_info is None:  # single-process data loading, return the full iterator
-            per_worker = self.num_steps
             worker_id = 0
             num_workers = 1
         else:  # multiple workers, split the work
-            per_worker = int(math.ceil(self.num_steps / float(worker_info.num_workers)))
             worker_id = worker_info.id
             num_workers = worker_info.num_workers
 
-        for local_step in range(per_worker):
+        # Worker i yields the steps i, i + num_workers, ..., so that the workers
+        # together yield each of the num_steps steps once.
+        for step in range(worker_id, self.num_steps, num_workers):
             batch_shape = self.batch_shape_sampler_function(
                 epoch=self.epoch_count,
-                step=local_step * num_workers + worker_id,
+                step=step,
             )
 
             # Prepare kwargs for the actual batch fetching method
@@ -92,7 +109,7 @@ class _BatchedIterableDataset(IterableDataset[Batch]):
             # Ensure single_eval_pos is set on the batch object if get_batch_method doesn't handle it
             if b.single_eval_pos is None:
                 b.single_eval_pos = batch_shape.single_eval_pos
-            b.step = local_step * num_workers + worker_id + 10000 * self.epoch_count
+            b.step = step + 10000 * self.epoch_count
             yield b
         self.epoch_count += 1
 
@@ -106,9 +123,17 @@ class StandardDataLoader(DataLoader):
         batch_shape_sampler_function: Callable[[int, int], BatchShape],
         num_workers=4,
         persistent_workers=False,  # can't update epoch_count from the outside if True and num_workers > 0
+        seed_offset: int = 0,  # added to the seeds of the workers
+        seed: int = 0,  # the seed of the run, part of the seeds of the workers
+        fixed_epoch: int | None = None,  # if set, each pass yields this epoch
         **get_batch_kwargs,
     ):
         set_locals_in_self(locals())
+        if fixed_epoch is not None and persistent_workers and num_workers > 0:
+            raise ValueError(
+                "A loader with a fixed epoch starts its workers again for each pass, "
+                "so it cannot keep persistent workers."
+            )
 
         # The stuff outside the or is set as class attribute before instantiation.
         self.epoch_count = 0
@@ -146,8 +171,17 @@ class StandardDataLoader(DataLoader):
         assert hasattr(
             self, "model"
         ), "Please assign model with `dl.model = ...` before training."
-        self.epoch_count += 1
-        self.worker_init_fn = partial(worker_init_fn, epoch=self.epoch_count)
+        if self.fixed_epoch is None:
+            self.epoch_count += 1
+        else:
+            # The epoch selects the batch shapes and the seeds of the workers.
+            self.epoch_count = self.dataset.epoch_count = self.fixed_epoch
+        self.worker_init_fn = partial(
+            worker_init_fn,
+            epoch=self.epoch_count,
+            seed_offset=self.seed_offset,
+            seed=self.seed,
+        )
         # The iteration logic is now handled by _BatchedIterableDataset passed to super().__init__
         return super().__iter__()
 

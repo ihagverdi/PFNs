@@ -12,6 +12,7 @@ class EpochResult(tp.NamedTuple):
     nan_share: float  # share of NaN values
     ignore_share: float  # share of ignored values (-100)
     importance_sampling_infos: list  # gradient magnitude info
+    skipped_steps: int = 0  # optimizer steps skipped for an inf or NaN gradient
 
 
 @dataclass
@@ -23,6 +24,7 @@ class Metrics:
     forward_time: float = 0.0
     step_time: float = 0.0
     time_to_get_batch: float = 0.0
+    skipped_steps: int = 0
 
     @torch.no_grad()
     def update(
@@ -51,6 +53,7 @@ class Metrics:
             nan_share=self.nan_steps.cpu().item() / self.steps_per_epoch,
             ignore_share=self.ignore_steps.cpu().item() / self.steps_per_epoch,
             importance_sampling_infos=importance_sampling_infos,
+            skipped_steps=self.skipped_steps,
         )
 
 

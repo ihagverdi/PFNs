@@ -5,6 +5,7 @@ import math
 import os
 import random
 import re
+from contextlib import contextmanager
 
 import numpy as np
 import torch
@@ -132,7 +133,9 @@ def set_locals_in_self(locals):
     """
     self = locals["self"]
     for var_name, val in locals.items():
-        if var_name != "self":
+        # An __init__ that calls super() has the cell __class__ in its locals();
+        # setting it would turn an instance of a subclass into the base class.
+        if var_name not in ("self", "__class__"):
             setattr(self, var_name, val)
 
 
@@ -207,6 +210,32 @@ def nan_handling_missing_for_no_reason_value(nan_prob=1.0):
 
 def nan_handling_missing_for_a_reason_value(nan_prob=1.0):
     return get_nan_value(float("inf"), nan_prob)
+
+
+@contextmanager
+def fixed_random_state(seed: int):
+    """Seed torch, numpy and random with seed within the block, and restore their
+    states after it.
+
+    The block draws the same numbers each time, and the code after the block draws
+    the numbers it would draw without it. The CUDA generators are seeded and
+    restored only if CUDA is initialized, so that the block does not start CUDA.
+    """
+    devices = (
+        list(range(torch.cuda.device_count())) if torch.cuda.is_initialized() else []
+    )
+    numpy_state, python_state = np.random.get_state(), random.getstate()
+    try:
+        with torch.random.fork_rng(devices=devices):
+            torch.random.default_generator.manual_seed(seed)
+            if devices:
+                torch.cuda.manual_seed_all(seed)
+            np.random.seed([seed & 0xFFFFFFFF, seed >> 32])  # takes 32-bit words
+            random.seed(seed)
+            yield
+    finally:
+        np.random.set_state(numpy_state)
+        random.setstate(python_state)
 
 
 def torch_nanmean(x, axis=0, return_nanshare=False):

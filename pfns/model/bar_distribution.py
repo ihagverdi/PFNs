@@ -602,15 +602,14 @@ class FullSupportBarDistribution(BarDistribution):
             nll_loss[ignore_loss_mask] = 0.0
 
         # TODO: Check with samuel whether to keep
-        self.losses_per_bucket += (
-            torch.scatter(
-                self.losses_per_bucket,
+        # Add each bucket's share of the mean loss of this call.
+        kept = ~ignore_loss_mask
+        if kept.any():
+            self.losses_per_bucket.index_add_(
                 0,
-                target_sample[~ignore_loss_mask].flatten(),
-                nll_loss[~ignore_loss_mask].flatten().detach(),
+                target_sample[kept],
+                nll_loss[kept].detach().to(self.losses_per_bucket.dtype) / kept.sum(),
             )
-            / target_sample[~ignore_loss_mask].numel()
-        )
 
         return nll_loss
 
@@ -990,15 +989,16 @@ def get_bucket_borders(
         assert (
             len(ys) > num_outputs
         ), f"Number of ys :{len(ys)} must be larger than num_outputs: {num_outputs}"
-        if len(ys) % num_outputs:
-            ys = ys[: -(len(ys) % num_outputs)]
-        ys_per_bucket = len(ys) // num_outputs
+        # Take the range before the trimming below, which drops the largest ys.
         if full_range is None:
             full_range = (ys.min(), ys.max())
         else:
             assert full_range[0] <= ys.min()
             assert full_range[1] >= ys.max()
             full_range = torch.tensor(full_range)  # type: ignore
+        if len(ys) % num_outputs:
+            ys = ys[: -(len(ys) % num_outputs)]
+        ys_per_bucket = len(ys) // num_outputs
 
         ys_sorted, ys_order = ys.sort(0)  # type: ignore
         borders = (
@@ -1010,7 +1010,12 @@ def get_bucket_borders(
             0,
         )
         if widen_borders_factor is not None:
-            borders = borders * widen_borders_factor
+            # Widen the range about its center. The inner borders stay at their
+            # quantiles, so the inner buckets keep equal shares of the ys.
+            assert widen_borders_factor >= 1.0, "widen_borders_factor must be >= 1"
+            center = (borders[0] + borders[-1]) / 2
+            half_width = (borders[-1] - borders[0]) / 2 * widen_borders_factor
+            borders[0], borders[-1] = center - half_width, center + half_width
 
     else:
         class_width = (full_range[1] - full_range[0]) / num_outputs  # type: ignore
