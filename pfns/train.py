@@ -658,6 +658,7 @@ def compute_loss(
             targets.flatten(),
             var=var_pred.flatten(),
         )
+        losses = losses.view(*targets.shape)
     elif isinstance(criterion, (nn.MSELoss, nn.BCEWithLogitsLoss)):
         targets[torch.isnan(targets)] = -100
         losses = criterion(output.flatten(), targets.flatten())

@@ -81,6 +81,23 @@ def test_compute_loss_cross_entropy():
     assert nan_share == 0.0
 
 
+def test_compute_loss_gaussian_nll():
+    torch.manual_seed(0)
+    output = torch.randn(2, 4, 2)
+    targets = torch.randn(2, 4)
+    criterion = nn.GaussianNLLLoss(reduction="none")
+
+    loss, nan_share = compute_loss(
+        output, targets.clone(), criterion, n_targets_per_input=1, x_only_mode=False
+    )
+
+    expected = nn.functional.gaussian_nll_loss(
+        output[..., 0], targets, output[..., 1].abs()
+    )
+    assert torch.allclose(loss, expected)
+    assert nan_share == 0.0
+
+
 def test_validation_batches_differ_from_training_batches(monkeypatch):
     loaders = _record_loaders(monkeypatch)
     c = _config(epochs=1, validation_period=1, num_workers=2)
