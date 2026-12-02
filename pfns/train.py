@@ -152,6 +152,7 @@ def train(
         device=device,  # Pass the torch device object
         n_targets_per_input=c.n_targets_per_input,
         persistent_workers=True,  # can have persistent workers, as the dataset is counting the epochs itself here
+        seed=c.batch_shape_sampler.seed,
         **current_extra_prior_kwargs_dict,
     )
 
@@ -165,6 +166,7 @@ def train(
         # without an offset, its workers would draw the training batches when
         # test_priors is None
         seed_offset=data_loading.VALIDATION_SEED_OFFSET,
+        seed=c.batch_shape_sampler.seed,
         **current_extra_prior_kwargs_dict,
     )
 

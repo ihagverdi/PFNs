@@ -166,6 +166,15 @@ def test_validation_batches_differ_from_training_batches(monkeypatch):
         assert not torch.equal(train_batch.x, test_batch.x)
 
 
+def test_loaders_use_the_config_seed(monkeypatch):
+    loaders = _record_loaders(monkeypatch)
+    c = _config(epochs=1, validation_period=1, num_workers=0)
+    train(c, device="cpu", reusable_config=False)
+
+    assert len(loaders) == 2
+    assert all(loader.seed == c.batch_shape_sampler.seed for loader in loaders)
+
+
 @pytest.mark.parametrize("num_workers", [0, 2])
 def test_resume_continues_the_data_epochs(monkeypatch, tmp_path, num_workers):
     loaders = _record_loaders(monkeypatch)

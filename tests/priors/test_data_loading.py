@@ -16,13 +16,14 @@ def _get_batch(batch_size, seq_len, num_features, single_eval_pos, **kwargs):
     return Batch(x=x, y=y, target_y=y)
 
 
-def _loader(num_steps, num_workers, loader_class=StandardDataLoader):
+def _loader(num_steps, num_workers, loader_class=StandardDataLoader, **kwargs):
     sampler = BatchShapeSamplerConfig(batch_size=2, max_seq_len=5, max_num_features=2)
     loader = loader_class(
         get_batch_method=_get_batch,
         num_steps=num_steps,
         batch_shape_sampler_function=sampler.sample_batch_shape,
         num_workers=num_workers,
+        **kwargs,
     )
     loader.model = None
     return loader
@@ -41,6 +42,15 @@ class _LoaderSubclass(StandardDataLoader):
 def test_loader_subclass_keeps_its_class():
     loader = _loader(num_steps=1, num_workers=0, loader_class=_LoaderSubclass)
     assert type(loader) is _LoaderSubclass
+
+
+def test_loader_seed_selects_the_data():
+    def batches(seed):
+        return [batch.x for batch in _loader(num_steps=2, num_workers=2, seed=seed)]
+
+    first, same, other = batches(0), batches(0), batches(1)
+    assert all(torch.equal(a, b) for a, b in zip(first, same))
+    assert not any(torch.equal(a, b) for a, b in zip(first, other))
 
 
 def _worker_draws(monkeypatch, worker_id, rank, epoch):
