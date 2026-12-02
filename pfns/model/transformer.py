@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import random
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from functools import partial
@@ -119,6 +118,7 @@ class TableTransformer(nn.Module):
                 be initialized with zeros.
                 Thus, the layers will start out as identity functions.
             seed: The seed to use for the random embeddings that identify features.
+                Defaults to 0.
             precomputed_kv: Experimental
             style_encoder: A nn.Module that per dataset takes in a single style vector (batch_size, -1)
                 or one style vector per feature (batch_size, num_features, -1) and returns a style embedding of the shape (batch_size, ninp)
@@ -216,7 +216,10 @@ class TableTransformer(nn.Module):
             self.feature_positional_embedding_embeddings = nn.Linear(ninp // 4, ninp)
 
         self.cached_feature_positional_embeddings: torch.Tensor | None = None
-        self.seed = seed if seed is not None else random.randint(0, 1_000_000)  # noqa: S311
+        # The seed fixes the random feature embeddings, which the trained weights
+        # depend on. It is not part of the state dict, so a random default would
+        # give a reloaded model other embeddings.
+        self.seed = seed if seed is not None else 0
 
         self.style_encoder = style_encoder
         if y_style_encoder is not None:
