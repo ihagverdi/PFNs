@@ -1,4 +1,3 @@
-import math
 import os
 import random
 from copy import deepcopy
@@ -64,18 +63,18 @@ class _BatchedIterableDataset(IterableDataset[Batch]):
         # Extract necessary parameters from stored kwargs for clarity
         worker_info = torch.utils.data.get_worker_info()
         if worker_info is None:  # single-process data loading, return the full iterator
-            per_worker = self.num_steps
             worker_id = 0
             num_workers = 1
         else:  # multiple workers, split the work
-            per_worker = int(math.ceil(self.num_steps / float(worker_info.num_workers)))
             worker_id = worker_info.id
             num_workers = worker_info.num_workers
 
-        for local_step in range(per_worker):
+        # Worker i yields the steps i, i + num_workers, ..., so that the workers
+        # together yield each of the num_steps steps once.
+        for step in range(worker_id, self.num_steps, num_workers):
             batch_shape = self.batch_shape_sampler_function(
                 epoch=self.epoch_count,
-                step=local_step * num_workers + worker_id,
+                step=step,
             )
 
             # Prepare kwargs for the actual batch fetching method
@@ -92,7 +91,7 @@ class _BatchedIterableDataset(IterableDataset[Batch]):
             # Ensure single_eval_pos is set on the batch object if get_batch_method doesn't handle it
             if b.single_eval_pos is None:
                 b.single_eval_pos = batch_shape.single_eval_pos
-            b.step = local_step * num_workers + worker_id + 10000 * self.epoch_count
+            b.step = step + 10000 * self.epoch_count
             yield b
         self.epoch_count += 1
 
