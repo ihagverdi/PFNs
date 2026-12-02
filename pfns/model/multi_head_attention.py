@@ -736,6 +736,7 @@ class MultiHeadAttention(torch.nn.Module):
                     seqlen_q,
                     seqlen_kv,
                     dropout_p=dropout_p,
+                    softmax_scale=softmax_scale,
                     causal=False,
                     return_attn_probs=False,
                     deterministic=False,
@@ -745,10 +746,15 @@ class MultiHeadAttention(torch.nn.Module):
                     "This requirement is here for safety but not strictly necessary."
                     "Needs testing/coding to remove."
                 )
+                d_k_ = d_k
                 if d_k < d_v:
-                    k = torch.nn.functional.pad(k, d_v - d_k)
-                    q = torch.nn.functional.pad(v, d_v - d_k)
+                    # Zero-pad q and k to the head size of v. This keeps q @ k.T, but
+                    # the default scale must stay 1 / sqrt(d_k).
+                    k = torch.nn.functional.pad(k, (0, d_v - d_k))
+                    q = torch.nn.functional.pad(q, (0, d_v - d_k))
                     d_k_ = d_v
+                    if softmax_scale is None:
+                        softmax_scale = d_k**-0.5
                 k = MultiHeadAttention.broadcast_kv_across_heads(
                     k,
                     share_kv_across_n_heads,

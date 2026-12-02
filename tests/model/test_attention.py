@@ -146,3 +146,93 @@ def test_attention_caching():
 if __name__ == "__main__":
     test_attention()
     test_attention_caching()
+
+
+def _reference_attention(q, k, v, softmax_scale):
+    """Softmax attention in float32; q: (b, s_q, h, d_k), k: (b, s_kv, h, d_k)."""
+    scale = q.shape[-1] ** -0.5 if softmax_scale is None else softmax_scale
+    logits = torch.einsum("bqhd,bkhd->bqkh", q.float(), k.float()) * scale
+    return torch.einsum("bqkh,bkhd->bqhd", torch.softmax(logits, dim=2), v.float())
+
+
+def _unflatten(t, cu_seqlens, max_seqlen):
+    return t.reshape(len(cu_seqlens) - 1, max_seqlen, *t.shape[1:])
+
+
+def _fake_flash_unpadded(q, k, v, cu_q, cu_k, max_q, max_k, softmax_scale=None, **_):
+    """Stand-in for flash_attn_unpadded_func: same arguments, same default scale."""
+    out = _reference_attention(
+        _unflatten(q, cu_q, max_q),
+        _unflatten(k, cu_k, max_k),
+        _unflatten(v, cu_k, max_k),
+        softmax_scale,
+    )
+    return out.reshape(-1, *out.shape[2:]).to(q.dtype)
+
+
+def _fake_flash_kvpacked(q, kv, cu_q, cu_k, max_q, max_k, softmax_scale=None, **_):
+    return _fake_flash_unpadded(
+        q, kv[:, 0], kv[:, 1], cu_q, cu_k, max_q, max_k, softmax_scale
+    )
+
+
+def _fake_flash_qkvpacked(qkv, cu, max_s, softmax_scale=None, **_):
+    return _fake_flash_unpadded(
+        qkv[:, 0], qkv[:, 1], qkv[:, 2], cu, cu, max_s, max_s, softmax_scale
+    )
+
+
+@pytest.mark.parametrize(
+    "packing,d_k,d_v,softmax_scale",
+    [
+        ("qkv", 8, 8, None),
+        ("kv", 8, 8, None),
+        ("kv", 8, 8, 0.1),
+        ("separate", 8, 8, None),
+        ("separate", 4, 8, None),
+        ("separate", 4, 8, 0.1),
+    ],
+)
+def test_flash_attention_branch(monkeypatch, packing, d_k, d_v, softmax_scale):
+    """The flash-attn branch must compute the same attention as the other branches.
+
+    flash-attn is not needed: its functions are replaced by a reference
+    implementation with the same signature and the same default scale
+    1 / sqrt(head size of q).
+    """
+    import pfns.model.multi_head_attention as mha
+
+    monkeypatch.setattr(mha, "HAVE_FLASH_ATTN", True)
+    monkeypatch.setattr(
+        mha, "flash_attn_unpadded_func", _fake_flash_unpadded, raising=False
+    )
+    monkeypatch.setattr(
+        mha, "flash_attn_unpadded_kvpacked_func", _fake_flash_kvpacked, raising=False
+    )
+    monkeypatch.setattr(
+        mha, "flash_attn_unpadded_qkvpacked_func", _fake_flash_qkvpacked, raising=False
+    )
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (8, 0))
+
+    gen = torch.Generator().manual_seed(0)
+    seqlen_kv = 5 if packing == "qkv" else 7
+    q = torch.randn(2, 5, 2, d_k, generator=gen).half()
+    k = torch.randn(2, seqlen_kv, 2, d_k, generator=gen).half()
+    v = torch.randn(2, seqlen_kv, 2, d_v, generator=gen).half()
+    if packing == "qkv":
+        inputs = dict(q=None, k=None, v=None, kv=None, qkv=torch.stack([q, k, v], 2))
+    elif packing == "kv":
+        inputs = dict(q=q, k=None, v=None, kv=torch.stack([k, v], 2), qkv=None)
+    else:
+        inputs = dict(q=q, k=k, v=v, kv=None, qkv=None)
+
+    out = MultiHeadAttention.compute_attention_heads(
+        **inputs, softmax_scale=softmax_scale, positions_num_measures=0
+    )
+
+    scale = d_k**-0.5 if softmax_scale is None else softmax_scale
+    expected = _reference_attention(q, k, v, scale)
+    assert out.shape == expected.shape
+    assert torch.allclose(out.float(), expected, atol=2e-3)
