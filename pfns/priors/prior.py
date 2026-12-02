@@ -60,7 +60,9 @@ class AdhocPriorConfig(PriorConfig):
                 else [self.get_batch_methods]
             )
 
-        return partial(get_batch_sequence(*get_batch_methods), **self.prior_kwargs)
+        return partial(
+            get_batch_sequence(*get_batch_methods), **(self.prior_kwargs or {})
+        )
 
 
 @dataclass
