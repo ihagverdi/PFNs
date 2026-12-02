@@ -132,7 +132,9 @@ def set_locals_in_self(locals):
     """
     self = locals["self"]
     for var_name, val in locals.items():
-        if var_name != "self":
+        # An __init__ that calls super() has the cell __class__ in its locals();
+        # setting it would turn an instance of a subclass into the base class.
+        if var_name not in ("self", "__class__"):
             setattr(self, var_name, val)
 
 
