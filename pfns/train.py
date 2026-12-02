@@ -715,7 +715,7 @@ def compute_loss(
     elif isinstance(criterion, nn.CrossEntropyLoss):
         targets[torch.isnan(targets)] = -100
         losses = criterion(
-            output.reshape(-1, len(criterion.weight)),
+            output.reshape(-1, output.shape[-1]),
             targets.long().flatten(),
         )
         losses = losses.view(*targets.shape)
