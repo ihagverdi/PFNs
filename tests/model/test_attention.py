@@ -183,6 +183,51 @@ def _fake_flash_qkvpacked(qkv, cu, max_s, softmax_scale=None, **_):
 
 
 @pytest.mark.parametrize(
+    "capability,uses_gqa",
+    [((7, 5), False), ((8, 0), True), ((9, 0), True), ((10, 0), True), ((12, 0), True)],
+)
+def test_grouped_query_attention_by_compute_capability(
+    monkeypatch, capability, uses_gqa
+):
+    """GPUs from compute capability 8.0 on, 10.x and 12.x included, use enable_gqa."""
+    import pfns.model.multi_head_attention as mha
+
+    sdpa = torch.nn.functional.scaled_dot_product_attention
+    calls = []
+
+    def recording_sdpa(*args, **kwargs):
+        calls.append(kwargs)
+        return sdpa(*args, **kwargs)
+
+    monkeypatch.setattr(mha, "HAVE_FLASH_ATTN", False)
+    monkeypatch.setattr(
+        torch.nn.functional, "scaled_dot_product_attention", recording_sdpa
+    )
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda, "get_device_capability", lambda device=None: capability
+    )
+
+    gen = torch.Generator().manual_seed(0)
+    q = torch.randn(2, 5, 4, 8, generator=gen)
+    k = torch.randn(2, 7, 2, 8, generator=gen)  # two query heads share a kv head
+    v = torch.randn(2, 7, 2, 8, generator=gen)
+    out = MultiHeadAttention.compute_attention_heads(
+        q, k, v, None, None, positions_num_measures=0
+    )
+
+    assert calls[-1].get("enable_gqa", False) == uses_gqa
+    expected = _reference_attention(
+        q,
+        MultiHeadAttention.broadcast_kv_across_heads(k, 2),
+        MultiHeadAttention.broadcast_kv_across_heads(v, 2),
+        None,
+    )
+    assert torch.allclose(out, expected, atol=1e-5)
+
+
+@pytest.mark.parametrize(
     "packing,d_k,d_v,softmax_scale",
     [
         ("qkv", 8, 8, None),
