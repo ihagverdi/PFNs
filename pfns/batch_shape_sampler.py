@@ -39,9 +39,10 @@ class BatchShapeSamplerConfig(BaseConfig):
     seed: int = 42
 
     def sample_batch_shape(self, epoch: int, step: int) -> BatchShape:
-        # Create deterministic seed based on epoch and step
-        seed = self.seed + epoch * 10000 + step
-        rng = random.Random(seed)
+        # Create deterministic seed based on epoch and step. A string seed is hashed
+        # with SHA-512, so it is the same in all processes, and unlike an integer
+        # such as seed + epoch * 10000 + step it does not repeat across epochs.
+        rng = random.Random(f"{self.seed}-{epoch}-{step}")
 
         # it seems to be beneficial to oversample small numbers of features
         num_features = rng.randint(self.min_num_features, self.max_num_features)
