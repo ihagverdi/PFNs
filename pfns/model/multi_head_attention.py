@@ -426,6 +426,7 @@ class MultiHeadAttention(torch.nn.Module):
         cache_kv: bool,
         use_cached_kv: bool,
         reuse_first_head_kv: bool,
+        rope_vals: torch.Tensor | None = None,  # shape: [batch, seq_len, head dim]
     ) -> tuple[
         torch.Tensor,
         torch.Tensor,
@@ -498,6 +499,23 @@ class MultiHeadAttention(torch.nn.Module):
                     k = k.expand(*expand_shape)
                     v = v.expand(*expand_shape)
 
+        # Rotate the keys before they are cached: the rope values of a later call
+        # belong to its own rows, not to the cached ones. Keys from the cache are
+        # rotated already.
+        if rope_vals is not None:
+            if q is not None:
+                q = apply_rope(q, rope_vals)
+            if not use_cached_kv:
+                if k is not None:
+                    k = apply_rope(k, rope_vals[:, : k.shape[1]])
+                if kv is not None:
+                    kv[..., 0, :, :] = apply_rope(
+                        kv[..., 0, :, :], rope_vals[:, : kv.shape[1]]
+                    )
+            if qkv is not None:
+                qkv[..., 0, :, :] = apply_rope(qkv[..., 0, :, :], rope_vals)
+                qkv[..., 1, :, :] = apply_rope(qkv[..., 1, :, :], rope_vals)
+
         if cache_kv:
             if k_cache is not None:
                 k_cache[:] = k
@@ -541,20 +559,8 @@ class MultiHeadAttention(torch.nn.Module):
             cache_kv=cache_kv,
             use_cached_kv=use_cached_kv,
             reuse_first_head_kv=reuse_first_head_kv,
+            rope_vals=rope_vals,
         )
-
-        if rope_vals is not None:
-            if q is not None:
-                q = apply_rope(q, rope_vals)
-            if k is not None:
-                k = apply_rope(k, rope_vals[:, : k.shape[1]])
-            if kv is not None:
-                kv[..., 0, :, :] = apply_rope(
-                    kv[..., 0, :, :], rope_vals[:, : kv.shape[1]]
-                )
-            if qkv is not None:
-                qkv[..., 0, :, :] = apply_rope(qkv[..., 0, :, :], rope_vals)
-                qkv[..., 1, :, :] = apply_rope(qkv[..., 1, :, :], rope_vals)
 
         attention_head_outputs = self.compute_attention_heads(
             q,

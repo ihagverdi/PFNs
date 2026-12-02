@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import random
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from functools import partial
@@ -119,6 +118,7 @@ class TableTransformer(nn.Module):
                 be initialized with zeros.
                 Thus, the layers will start out as identity functions.
             seed: The seed to use for the random embeddings that identify features.
+                Defaults to 0.
             precomputed_kv: Experimental
             style_encoder: A nn.Module that per dataset takes in a single style vector (batch_size, -1)
                 or one style vector per feature (batch_size, num_features, -1) and returns a style embedding of the shape (batch_size, ninp)
@@ -216,7 +216,10 @@ class TableTransformer(nn.Module):
             self.feature_positional_embedding_embeddings = nn.Linear(ninp // 4, ninp)
 
         self.cached_feature_positional_embeddings: torch.Tensor | None = None
-        self.seed = seed if seed is not None else random.randint(0, 1_000_000)  # noqa: S311
+        # The seed fixes the random feature embeddings, which the trained weights
+        # depend on. It is not part of the state dict, so a random default would
+        # give a reloaded model other embeddings.
+        self.seed = seed if seed is not None else 0
 
         self.style_encoder = style_encoder
         if y_style_encoder is not None:
@@ -751,51 +754,52 @@ class TableTransformer(nn.Module):
             x += self.cached_embeddings[None, None]
             return x, y
 
-        with isolate_torch_rng(self.seed, device=x.device):
-            if self.feature_positional_embedding == "normal_rand_vec":
-                embs = torch.randn(
+        # Draw the random values on the CPU in float32 with a generator of their own.
+        # The values that torch draws depend on the device and the dtype, so drawing
+        # them like x would give other embeddings on another device or under autocast
+        # than the ones the model was trained with.
+        generator = torch.Generator().manual_seed(self.seed)
+        if self.feature_positional_embedding == "normal_rand_vec":
+            embs = torch.randn(
+                (x.shape[2], x.shape[3]),  # (num_groups, emsize)
+                generator=generator,
+            ).to(x.device, x.dtype)
+            x += embs[None, None]  # Broadcast across batch and seq_len
+        elif self.feature_positional_embedding == "uni_rand_vec":
+            embs = (
+                torch.rand(
                     (x.shape[2], x.shape[3]),  # (num_groups, emsize)
-                    device=x.device,
-                    dtype=x.dtype,
+                    generator=generator,
                 )
-                x += embs[None, None]  # Broadcast across batch and seq_len
-            elif self.feature_positional_embedding == "uni_rand_vec":
-                embs = (
-                    torch.rand(
-                        (x.shape[2], x.shape[3]),  # (num_groups, emsize)
-                        device=x.device,
-                        dtype=x.dtype,
-                    )
-                    * 2
-                    - 1
-                )
-                x += embs[None, None]
-            elif self.feature_positional_embedding == "learned":
-                w = self.feature_positional_embedding_embeddings.weight
-                embs = w[
-                    torch.randint(
-                        0,
-                        w.shape[0],
-                        (x.shape[2],),  # num_groups indices
-                    )
-                ]  # (num_groups, emsize)
-                x += embs[None, None]
-            elif self.feature_positional_embedding == "subspace":
-                # x.shape[2] is num_groups, x.shape[3] is emsize
-                # Generate (num_groups, emsize // 4) random vectors
-                rand_vecs_for_subspace = torch.randn(
-                    (x.shape[2], x.shape[3] // 4),
-                    device=x.device,
-                    dtype=x.dtype,
-                )
-                embs = self.feature_positional_embedding_embeddings(
-                    rand_vecs_for_subspace
-                )  # (num_groups, emsize)
-                x += embs[None, None]
-            elif self.feature_positional_embedding is None:
-                embs = None
-            else:
-                raise ValueError(f"Unknown {self.feature_positional_embedding=}")
+                * 2
+                - 1
+            ).to(x.device, x.dtype)
+            x += embs[None, None]
+        elif self.feature_positional_embedding == "learned":
+            w = self.feature_positional_embedding_embeddings.weight
+            embs = w[
+                torch.randint(
+                    0,
+                    w.shape[0],
+                    (x.shape[2],),  # num_groups indices
+                    generator=generator,
+                ).to(w.device)
+            ]  # (num_groups, emsize)
+            x += embs[None, None]
+        elif self.feature_positional_embedding == "subspace":
+            # x.shape[2] is num_groups, x.shape[3] is emsize
+            # Generate (num_groups, emsize // 4) random vectors
+            subspace = self.feature_positional_embedding_embeddings
+            rand_vecs_for_subspace = torch.randn(
+                (x.shape[2], x.shape[3] // 4),
+                generator=generator,
+            ).to(x.device, subspace.weight.dtype)
+            embs = subspace(rand_vecs_for_subspace)  # (num_groups, emsize)
+            x += embs[None, None]
+        elif self.feature_positional_embedding is None:
+            embs = None
+        else:
+            raise ValueError(f"Unknown {self.feature_positional_embedding=}")
 
         self.cached_embeddings = None
         if cache_embeddings and embs is not None:
