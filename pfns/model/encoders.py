@@ -552,18 +552,27 @@ class VariableNumFeaturesEncoderStep(SeqEncStep):
         self.normalize_by_sqrt = normalize_by_sqrt
         self.number_of_used_features_ = None
 
-    def _fit(self, x: torch.Tensor, **kwargs: Any) -> None:
+    def _fit(
+        self, x: torch.Tensor, single_eval_pos: int | None = None, **kwargs: Any
+    ) -> None:
         """Compute the number of used features on the training set.
 
+        A feature is used if its value varies within the training rows. With fewer
+        than two training rows, no feature can be seen to vary, so all features
+        count as used.
+
         Args:
-            x: The input tensor.
+            x: The input tensor of shape (seq_len, batch_size, num_features).
+            single_eval_pos: The number of training rows at the start of x.
             **kwargs: Additional keyword arguments (unused).
         """
-        sel = (x[1:] == x[0]).sum(0) != (x.shape[0] - 1)
-        self.number_of_used_features_ = torch.clip(
-            sel.sum(-1).unsqueeze(-1),
-            min=1,
-        ).cpu()
+        train_x = x[:single_eval_pos]
+        if train_x.shape[0] < 2:
+            used = torch.full((x.shape[1], 1), x.shape[2], device=x.device)
+        else:
+            sel = (train_x[1:] == train_x[0]).sum(0) != (train_x.shape[0] - 1)
+            used = sel.sum(-1).unsqueeze(-1)
+        self.number_of_used_features_ = torch.clip(used, min=1).cpu()
 
     def _transform(self, x: torch.Tensor, **kwargs: Any) -> tuple[torch.Tensor]:
         """Transform the input tensor to have a fixed number of features.

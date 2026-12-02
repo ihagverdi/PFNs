@@ -1,0 +1,72 @@
+import pytest
+import torch
+from pfns.model.bar_distribution import BarDistributionConfig
+from pfns.model.encoders import VariableNumFeaturesEncoderStep
+from pfns.model.transformer_config import TransformerConfig
+
+
+def _model(encoder=None, features_per_group=2, attention_between_features=False):
+    torch.manual_seed(0)
+    return (
+        TransformerConfig(
+            criterion=BarDistributionConfig(
+                borders=torch.linspace(-3, 3, 11).tolist(), full_support=True
+            ),
+            encoder=encoder,
+            emsize=16,
+            nhid=32,
+            nlayers=2,
+            nhead=2,
+            features_per_group=features_per_group,
+            attention_between_features=attention_between_features,
+            model_extra_args={"zero_init": False},
+        )
+        .create_model()
+        .eval()
+    )
+
+
+def test_variable_num_features_counts_training_rows_only():
+    step = VariableNumFeaturesEncoderStep(num_features=2)
+    x = torch.randn(6, 3, 2)
+    x[:, :, 1] = 0.5  # constant feature
+    changed = x.clone()
+    changed[4, :, 1] = 2.0  # varies in a test row only
+
+    out = step({"main": x}, single_eval_pos=4)["main"]
+    out_changed = step({"main": changed}, single_eval_pos=4)["main"]
+
+    assert torch.equal(out[:4], out_changed[:4])
+    assert torch.equal(out[5], out_changed[5])
+    # one of two features is used in the training rows: scale sqrt(2 / 1)
+    assert torch.allclose(out[:4, :, 0], x[:4, :, 0] * 2**0.5)
+
+
+@pytest.mark.parametrize("single_eval_pos", [0, 1])
+def test_variable_num_features_with_fewer_than_two_training_rows(single_eval_pos):
+    step = VariableNumFeaturesEncoderStep(num_features=2)
+    x = torch.randn(5, 3, 2)
+    changed = x.clone()
+    changed[3:] += 1.0
+
+    out = step({"main": x}, single_eval_pos=single_eval_pos)["main"]
+    out_changed = step({"main": changed}, single_eval_pos=single_eval_pos)["main"]
+
+    assert torch.equal(out, x)  # all features count as used: no rescaling
+    assert torch.equal(out[:3], out_changed[:3])
+
+
+def test_default_x_encoder_does_not_use_test_rows():
+    model = _model(encoder=None)  # default x encoder with VariableNumFeatures
+    x = torch.randn(2, 8, 2)
+    x[:, :, 1] = 0.3
+    changed = x.clone()
+    changed[:, 6, 1] = 1.7  # only test row 6 changes, in the constant feature
+    y = torch.randn(2, 5)
+
+    with torch.no_grad():
+        out = model(x=x, y=y, only_return_standard_out=False)
+        out_changed = model(x=changed, y=y, only_return_standard_out=False)
+
+    assert torch.equal(out["train_embeddings"], out_changed["train_embeddings"])
+    assert torch.equal(out["standard"][:, 0], out_changed["standard"][:, 0])
