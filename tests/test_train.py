@@ -166,6 +166,33 @@ def test_validation_batches_differ_from_training_batches(monkeypatch):
         assert not torch.equal(train_batch.x, test_batch.x)
 
 
+@pytest.mark.parametrize("num_workers", [0, 2])
+def test_each_validation_uses_the_same_batches(monkeypatch, num_workers):
+    loaders = _record_loaders(monkeypatch)
+    c = _config(epochs=2, validation_period=1, num_workers=num_workers)
+    train(c, device="cpu", reusable_config=False)
+
+    test_batches = loaders[1].batches
+    assert len(test_batches) == 4  # two validations of two steps
+    for first, second in zip(test_batches[:2], test_batches[2:]):
+        assert torch.equal(first.x, second.x)
+        assert torch.equal(first.y, second.y)
+
+
+def test_validation_keeps_the_training_batches(monkeypatch):
+    def training_batches(validation_period):
+        loaders = _record_loaders(monkeypatch)
+        torch.manual_seed(0)
+        c = _config(epochs=2, validation_period=validation_period, num_workers=0)
+        train(c, device="cpu", reusable_config=False)
+        return loaders[0].batches
+
+    with_validation, without_validation = training_batches(1), training_batches(None)
+    assert len(with_validation) == len(without_validation) == 4
+    for first, second in zip(with_validation, without_validation):
+        assert torch.equal(first.x, second.x)
+
+
 def test_loaders_use_the_config_seed(monkeypatch):
     loaders = _record_loaders(monkeypatch)
     c = _config(epochs=1, validation_period=1, num_workers=0)

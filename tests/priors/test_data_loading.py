@@ -53,6 +53,11 @@ def test_loader_seed_selects_the_data():
     assert not any(torch.equal(a, b) for a, b in zip(first, other))
 
 
+def test_loader_with_a_fixed_epoch_rejects_persistent_workers():
+    with pytest.raises(ValueError):
+        _loader(num_steps=1, num_workers=2, fixed_epoch=1, persistent_workers=True)
+
+
 def _worker_draws(monkeypatch, worker_id, rank, epoch):
     """Run worker_init_fn as one worker of one rank and return its first draws."""
     monkeypatch.setattr(data_loading.dist, "is_initialized", lambda: True)

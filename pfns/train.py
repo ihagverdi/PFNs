@@ -156,18 +156,31 @@ def train(
         **current_extra_prior_kwargs_dict,
     )
 
+    validation_epoch = 1
     test_data_loader = actual_dataloader_class(
         get_batch_method=test_get_batch_method_instance,  # Use the constructed/resolved instance
         batch_shape_sampler_function=c.batch_shape_sampler.sample_batch_shape,
         num_steps=c.steps_per_epoch,
         device=device,  # Pass the torch device object
         n_targets_per_input=c.n_targets_per_input,
-        persistent_workers=False,  # can't have persistent workers, otherwise the epoch count is not updated
+        persistent_workers=False,  # the workers start again for each validation
         # without an offset, its workers would draw the training batches when
         # test_priors is None
         seed_offset=data_loading.VALIDATION_SEED_OFFSET,
         seed=c.batch_shape_sampler.seed,
+        # each validation uses the batches of this epoch
+        fixed_epoch=validation_epoch,
         **current_extra_prior_kwargs_dict,
+    )
+    # Validation draws its random numbers in the main process from this seed and
+    # restores the random state after it. Without workers, it thus draws the same
+    # batches each time and leaves the training batches as they are.
+    validation_seed = data_loading.worker_seed(
+        c.batch_shape_sampler.seed,
+        data_loading.VALIDATION_SEED_OFFSET,
+        rank,
+        epoch=validation_epoch,
+        worker_id=0,
     )
 
     assert (
@@ -285,10 +298,7 @@ def train(
                 or (epoch == c.epochs)
                 or (epoch == 1)
             ):
-                with torch.no_grad():
-                    test_data_loader.epoch_count = (
-                        epoch - 1
-                    )  # -1 because the data_loader.__iter__ increases before the epoch
+                with torch.no_grad(), utils.fixed_random_state(validation_seed):
                     val_epoch_result = train_or_evaluate_epoch(
                         c=c,
                         model=model,

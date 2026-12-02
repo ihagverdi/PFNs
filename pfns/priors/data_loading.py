@@ -125,9 +125,15 @@ class StandardDataLoader(DataLoader):
         persistent_workers=False,  # can't update epoch_count from the outside if True and num_workers > 0
         seed_offset: int = 0,  # added to the seeds of the workers
         seed: int = 0,  # the seed of the run, part of the seeds of the workers
+        fixed_epoch: int | None = None,  # if set, each pass yields this epoch
         **get_batch_kwargs,
     ):
         set_locals_in_self(locals())
+        if fixed_epoch is not None and persistent_workers and num_workers > 0:
+            raise ValueError(
+                "A loader with a fixed epoch starts its workers again for each pass, "
+                "so it cannot keep persistent workers."
+            )
 
         # The stuff outside the or is set as class attribute before instantiation.
         self.epoch_count = 0
@@ -165,7 +171,11 @@ class StandardDataLoader(DataLoader):
         assert hasattr(
             self, "model"
         ), "Please assign model with `dl.model = ...` before training."
-        self.epoch_count += 1
+        if self.fixed_epoch is None:
+            self.epoch_count += 1
+        else:
+            # The epoch selects the batch shapes and the seeds of the workers.
+            self.epoch_count = self.dataset.epoch_count = self.fixed_epoch
         self.worker_init_fn = partial(
             worker_init_fn,
             epoch=self.epoch_count,
