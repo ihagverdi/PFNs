@@ -278,7 +278,9 @@ class TableTransformer(nn.Module):
                 x_bf = x_bf.transpose(0, 1)
             if y_bf is not None:
                 # Ensure y_bf is a tensor before transposing. _forward will handle dict conversion.
-                if y_bf.numel() > 0:
+                # An empty y (no training rows) must be transposed as well, as its
+                # shape gives single_eval_pos.
+                if y_bf.dim() > 1:
                     y_bf = y_bf.transpose(0, 1)
             if test_x_bf is not None:
                 test_x_bf = test_x_bf.transpose(0, 1)

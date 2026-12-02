@@ -725,3 +725,26 @@ def test_layer_dropout_only_in_training():
     with torch.no_grad():
         train_outputs = [model(x=x, y=y) for _ in range(8)]
     assert any(not torch.equal(o, train_outputs[0]) for o in train_outputs[1:])
+
+
+@pytest.mark.parametrize("y_shape", [(0, 3), (0, 3, 1)])
+def test_sequence_first_without_training_rows(y_shape):
+    torch.manual_seed(0)
+    model = TableTransformer(
+        ninp=16,
+        nhead=2,
+        nhid=32,
+        nlayers=2,
+        zero_init=False,
+        batch_first=False,
+        decoder_dict={"standard": (None, 3)},
+    ).eval()
+    x = torch.randn(4, 3, 2)  # (seq_len, batch_size, num_features)
+
+    with torch.no_grad():
+        output = model(x=x, y=torch.zeros(y_shape))
+        model.batch_first = True
+        reference = model(x=x.transpose(0, 1), y=torch.zeros(3, 0))
+
+    assert output.shape == (4, 3, 3)
+    assert torch.allclose(output, reference.transpose(0, 1))
