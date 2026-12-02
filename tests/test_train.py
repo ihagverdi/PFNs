@@ -9,8 +9,15 @@ from pfns.model.transformer_config import TransformerConfig
 from pfns.optimizer import OptimizerConfig
 from pfns.priors.data_loading import StandardDataLoader
 from pfns.priors.prior import AdhocPriorConfig, Batch
-from pfns.train import compute_loss, MainConfig, train
+from pfns.train import (
+    compute_loss,
+    load_checkpoint,
+    MainConfig,
+    save_checkpoint,
+    train,
+)
 from torch import nn
+from torch.amp import GradScaler
 
 
 def _get_batch(batch_size, seq_len, num_features, single_eval_pos, **kwargs):
@@ -114,3 +121,29 @@ def test_resume_continues_the_data_epochs(monkeypatch, tmp_path, num_workers):
     # batch.step is step + 10000 * epoch of the data
     assert sorted(batch.step for batch in first_run.batches) == [10000, 10001]
     assert sorted(batch.step for batch in resumed_run.batches) == [20000, 20001]
+
+
+def test_checkpoint_keeps_the_loss_scale(tmp_path):
+    c = _config(epochs=1)
+    path = str(tmp_path / "checkpoint.pt")
+    model = c.model.create_model()
+    optimizer = c.optimizer.create_optimizer(model.parameters())
+    scaler = GradScaler("cpu")
+    scaler.scale(torch.tensor(1.0))  # creates the scale
+    scaler.update(new_scale=8.0)
+    save_checkpoint(model, optimizer, path, epoch=1, config=c, scaler=scaler)
+
+    model = c.model.create_model()
+    optimizer = c.optimizer.create_optimizer(model.parameters())
+    resumed_scaler = GradScaler("cpu")
+    load_checkpoint(
+        model,
+        optimizer,
+        None,
+        path,
+        "cpu",
+        load_function=partial(torch.load, weights_only=False),
+        scaler=resumed_scaler,
+    )
+
+    assert resumed_scaler.get_scale() == 8.0

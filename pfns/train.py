@@ -210,6 +210,8 @@ def train(
 
     start_epoch = 1  # Default start epoch
 
+    scaler = GradScaler() if c.train_mixed_precision else None
+
     if should_load_checkpoint(c, check_path_exists_function=check_path_exists_function):
         # load_checkpoint needs the scheduler instance, not the factory
         start_epoch = load_checkpoint(  # load_checkpoint might return start_epoch
@@ -219,6 +221,7 @@ def train(
             c.train_state_dict_load_path,
             device,
             load_function=load_object_function,
+            scaler=scaler,
         )
         # The data loader and its dataset count the epochs themselves, and these
         # counts select the batch shapes and the worker seeds. Continue them
@@ -242,8 +245,6 @@ def train(
             output_device=rank,
             broadcast_buffers=False,
         )
-
-    scaler = GradScaler() if c.train_mixed_precision else None
 
     # check that everything uses up-to-date APIs
     utils.check_compatibility(data_loader)
@@ -374,6 +375,7 @@ def train(
                     epoch,
                     config=c,
                     save_function=save_object_function,
+                    scaler=scaler,
                 )
 
     except KeyboardInterrupt:
@@ -706,6 +708,7 @@ def load_checkpoint(
     train_state_dict_load_path,
     device,
     load_function: tp.Callable | None = None,
+    scaler: GradScaler | None = None,
 ):
     print(f"Loading checkpoint from {train_state_dict_load_path}")
     if load_function is None:
@@ -716,6 +719,10 @@ def load_checkpoint(
             # New format with model, optimizer state and epoch
             model.load_state_dict(checkpoint["model_state_dict"], strict=True)
             optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+            # The loss scale of mixed precision training. Older checkpoints and
+            # disabled scalers have no state.
+            if scaler is not None and checkpoint.get("scaler_state_dict"):
+                scaler.load_state_dict(checkpoint["scaler_state_dict"])
             start_epoch = checkpoint["epoch"] + 1
             print(f"Resuming from epoch {start_epoch}")
             # Fast-forward the scheduler to the correct epoch
@@ -746,6 +753,7 @@ def save_checkpoint(
     epoch,
     config: MainConfig,
     save_function: tp.Callable | None = None,
+    scaler: GradScaler | None = None,
 ):
     set_model_to(model, optimizer, "eval")
     save_model = (
@@ -762,6 +770,8 @@ def save_checkpoint(
             "epoch": epoch,
             "config": config.to_dict(),
         }
+        if scaler is not None:
+            checkpoint["scaler_state_dict"] = scaler.state_dict()
         if save_function is None:
             os.makedirs(os.path.dirname(train_state_dict_save_path), exist_ok=True)
             save_function = torch.save
