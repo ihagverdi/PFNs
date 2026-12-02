@@ -1010,7 +1010,12 @@ def get_bucket_borders(
             0,
         )
         if widen_borders_factor is not None:
-            borders = borders * widen_borders_factor
+            # Widen the range about its center. The inner borders stay at their
+            # quantiles, so the inner buckets keep equal shares of the ys.
+            assert widen_borders_factor >= 1.0, "widen_borders_factor must be >= 1"
+            center = (borders[0] + borders[-1]) / 2
+            half_width = (borders[-1] - borders[0]) / 2 * widen_borders_factor
+            borders[0], borders[-1] = center - half_width, center + half_width
 
     else:
         class_width = (full_range[1] - full_range[0]) / num_outputs  # type: ignore

@@ -438,3 +438,15 @@ def test_bucket_borders_cover_all_ys():
     ys = torch.randn(1003)
     borders = bar_distribution.get_bucket_borders(10, ys=ys)
     assert borders[0] == ys.min() and borders[-1] == ys.max()
+
+
+def test_widened_bucket_borders_cover_ys_and_keep_inner_borders():
+    torch.manual_seed(0)
+    ys = 5.0 + torch.rand(1000)  # all ys in (5, 6)
+    borders = bar_distribution.get_bucket_borders(10, ys=ys)
+    widened = bar_distribution.get_bucket_borders(10, ys=ys, widen_borders_factor=1.2)
+
+    assert torch.equal(widened[1:-1], borders[1:-1])
+    width = borders[-1] - borders[0]
+    assert widened[0].item() == approx((borders[0] - 0.1 * width).item())
+    assert widened[-1].item() == approx((borders[-1] + 0.1 * width).item())
