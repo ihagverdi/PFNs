@@ -398,6 +398,6 @@ class PerFeatureLayer(Module):
         """Empty the trainset representation cache."""
         self.self_attn_between_items.empty_kv_cache()
 
-        # TODO: This could be None but this just ignored that fact here.
-        assert self.self_attn_between_features is not None
-        self.self_attn_between_features.empty_kv_cache()  # not necessary, just in case
+        # Layers without attention between features have no such sublayer.
+        if self.self_attn_between_features is not None:
+            self.self_attn_between_features.empty_kv_cache()  # not necessary, just in case
