@@ -14,7 +14,13 @@ from torch.utils.data import DataLoader, IterableDataset
 from typing_extensions import override
 
 
-def worker_init_fn(worker_id: int, epoch: int):
+# Seed offset for validation data loaders, so that their workers do not draw the
+# batches of the training workers. It lies far above all training seeds and keeps
+# the seeds below 2**32, the limit of np.random.seed.
+VALIDATION_SEED_OFFSET = 2**31
+
+
+def worker_init_fn(worker_id: int, epoch: int, seed_offset: int = 0):
     print(f"worker_init_fn {worker_id=} {epoch=}")
 
     # make sure each worker does not multi-thread
@@ -28,7 +34,7 @@ def worker_init_fn(worker_id: int, epoch: int):
         rank = 0
 
     worker_seed = worker_id
-    seed = worker_seed + rank * 100 + epoch * 10000
+    seed = worker_seed + rank * 100 + epoch * 10000 + seed_offset
 
     torch.manual_seed(seed)
     # No need to seed cuda in worker_init_fn if data loading is CPU-only
@@ -105,6 +111,7 @@ class StandardDataLoader(DataLoader):
         batch_shape_sampler_function: Callable[[int, int], BatchShape],
         num_workers=4,
         persistent_workers=False,  # can't update epoch_count from the outside if True and num_workers > 0
+        seed_offset: int = 0,  # added to the seeds of the workers
         **get_batch_kwargs,
     ):
         set_locals_in_self(locals())
@@ -146,7 +153,9 @@ class StandardDataLoader(DataLoader):
             self, "model"
         ), "Please assign model with `dl.model = ...` before training."
         self.epoch_count += 1
-        self.worker_init_fn = partial(worker_init_fn, epoch=self.epoch_count)
+        self.worker_init_fn = partial(
+            worker_init_fn, epoch=self.epoch_count, seed_offset=self.seed_offset
+        )
         # The iteration logic is now handled by _BatchedIterableDataset passed to super().__init__
         return super().__iter__()
 
