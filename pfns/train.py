@@ -843,6 +843,13 @@ def save_checkpoint(
     save_function: tp.Callable | None = None,
     scaler: GradScaler | None = None,
 ):
+    """Save the training state to train_state_dict_save_path.
+
+    Without save_function, the checkpoint is written with torch.save to a
+    temporary file next to the path and then moved to the path, so a failed save
+    keeps the previous checkpoint. A failed save raises its exception, so that
+    training does not go on without checkpoints.
+    """
     set_model_to(model, optimizer, "eval")
     save_model = (
         model.module
@@ -861,10 +868,31 @@ def save_checkpoint(
         if scaler is not None:
             checkpoint["scaler_state_dict"] = scaler.state_dict()
         if save_function is None:
-            directory = os.path.dirname(train_state_dict_save_path)
-            if directory:  # empty for a file in the working directory
-                os.makedirs(directory, exist_ok=True)
-            save_function = torch.save
-        save_function(checkpoint, train_state_dict_save_path)
+            save_atomically(checkpoint, train_state_dict_save_path)
+        else:
+            save_function(checkpoint, train_state_dict_save_path)
     except Exception as e:
         print(f"Error saving checkpoint: {e}")
+        raise
+
+
+def save_atomically(obj, path: str) -> None:
+    """Save obj with torch.save, so that path holds either its old or its new file.
+
+    The file is written to path + ".tmp" in the same directory and then replaces
+    the file at path. If the save fails, the temporary file is removed.
+    """
+    directory = os.path.dirname(path)
+    if directory:  # empty for a file in the working directory
+        os.makedirs(directory, exist_ok=True)
+    temporary_path = path + ".tmp"
+    try:
+        with open(temporary_path, "wb") as f:
+            torch.save(obj, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temporary_path, path)
+    except BaseException:
+        if os.path.exists(temporary_path):
+            os.remove(temporary_path)
+        raise

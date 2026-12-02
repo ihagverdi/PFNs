@@ -1,3 +1,5 @@
+import contextlib
+import os
 from dataclasses import replace
 from functools import partial
 
@@ -356,6 +358,55 @@ def test_checkpoint_keeps_the_loss_scale(tmp_path):
     )
 
     assert resumed_scaler.get_scale() == 8.0
+
+
+def _failing_torch_save(obj, f, *args, **kwargs):
+    """Stand-in for torch.save that writes part of a file and then fails."""
+    if isinstance(f, str):
+        with open(f, "wb") as file:
+            file.write(b"partial")
+    else:
+        f.write(b"partial")
+    raise OSError("No space left on device")
+
+
+@pytest.mark.parametrize("custom_save_function", [False, True])
+def test_failed_checkpoint_save_raises(monkeypatch, tmp_path, custom_save_function):
+    c = _config(epochs=1)
+    model = c.model.create_model()
+    optimizer = c.optimizer.create_optimizer(model.parameters())
+    if custom_save_function:
+        save_function = _failing_torch_save
+    else:
+        save_function = None
+        monkeypatch.setattr(torch, "save", _failing_torch_save)
+
+    with pytest.raises(OSError):
+        save_checkpoint(
+            model,
+            optimizer,
+            str(tmp_path / "checkpoint.pt"),
+            epoch=1,
+            config=c,
+            save_function=save_function,
+        )
+
+
+def test_failed_checkpoint_save_keeps_the_previous_checkpoint(monkeypatch, tmp_path):
+    c = _config(epochs=1)
+    path = str(tmp_path / "checkpoint.pt")
+    model = c.model.create_model()
+    optimizer = c.optimizer.create_optimizer(model.parameters())
+    save_checkpoint(model, optimizer, path, epoch=1, config=c)
+    assert os.listdir(tmp_path) == ["checkpoint.pt"]
+
+    monkeypatch.setattr(torch, "save", _failing_torch_save)
+    with contextlib.suppress(OSError):  # that it raises is tested on its own
+        save_checkpoint(model, optimizer, path, epoch=2, config=c)
+    monkeypatch.undo()
+
+    assert torch.load(path, weights_only=False)["epoch"] == 1
+    assert os.listdir(tmp_path) == ["checkpoint.pt"]
 
 
 def test_checkpoint_in_the_working_directory(monkeypatch, tmp_path):
