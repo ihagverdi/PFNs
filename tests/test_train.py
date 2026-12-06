@@ -331,6 +331,28 @@ def test_steps_skipped_by_the_grad_scaler_are_counted(monkeypatch, growth_interv
         assert torch.isfinite(value).all(), name
 
 
+def test_steps_with_nan_gradients_are_skipped_with_a_disabled_grad_scaler(
+    monkeypatch,
+):
+    """Without CUDA, GradScaler() disables itself and would take every step."""
+
+    def scaler_without_cuda():
+        with monkeypatch.context() as m:
+            m.setattr(torch.cuda, "is_available", lambda: False)
+            with pytest.warns(UserWarning, match="CUDA is not available"):
+                return GradScaler()
+
+    scalers, epoch_results, num_optimizer_steps, model = _train_with_nan_steps(
+        monkeypatch, scaler_without_cuda
+    )
+
+    assert len(scalers) == 1 and not scalers[0].is_enabled()
+    assert [r.skipped_steps for r in epoch_results] == _SKIPPED_STEPS_PER_EPOCH
+    assert num_optimizer_steps == 6 - len(_NAN_STEPS)
+    for name, value in model.named_parameters():
+        assert torch.isfinite(value).all(), name
+
+
 @dataclass(frozen=True)
 class _NoTrainingRowsAtEvenSteps(BatchShapeSamplerConfig):
     """Batch shapes without training rows at the even steps of an epoch."""

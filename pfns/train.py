@@ -600,7 +600,9 @@ def train_or_evaluate_epoch(
                                 w.grad = w.grad * batch.gradient_multipliers.view(-1)[0]
 
                     if training:
-                        if scaler:
+                        # A disabled scaler, such as GradScaler() without CUDA,
+                        # takes every step, so it gets the check below.
+                        if scaler is not None and scaler.is_enabled():
                             scale = scaler.get_scale()
                             scaler.step(optimizer)
                             scaler.update()
