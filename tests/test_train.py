@@ -17,9 +17,10 @@ from pfns.optimizer import OptimizerConfig
 from pfns.priors.data_loading import StandardDataLoader
 from pfns.priors.prior import AdhocPriorConfig, Batch
 from pfns.train import compute_loss, load_checkpoint, MainConfig, save_checkpoint, train
-from pfns.utils import torch_nanmean
+from pfns.utils import get_cosine_schedule_with_warmup, torch_nanmean
 from torch import nn
 from torch.amp import GradScaler
+from torch.optim.lr_scheduler import LRScheduler
 from torch.optim.optimizer import register_optimizer_step_post_hook
 
 
@@ -486,6 +487,311 @@ def test_resume_allows_other_paths_and_logging(tmp_path):
         num_workers=1,
     )
     _resume(resumed)  # starts after the last epoch, so it trains no further
+
+
+def _schedule(update, warmup_updates, total_updates):
+    """The factor of the learning rate at an update: linear warmup, cosine decay."""
+    if update < warmup_updates:
+        return update / warmup_updates
+    progress = (update - warmup_updates) / (total_updates - warmup_updates)
+    return 0.5 * (1 + math.cos(math.pi * progress))
+
+
+@contextlib.contextmanager
+def _record_schedule(monkeypatch, nan_steps=()):
+    """Record the learning rate of each optimizer update that train() takes.
+
+    Yields these learning rates and the schedulers that train() builds. The
+    steps in nan_steps, counted over all calls of train(), have a NaN loss.
+    """
+    learning_rates, schedulers = [], []
+    num_losses = [0]
+
+    def loss_with_nan_steps(*args, **kwargs):
+        loss, nan_share = compute_loss(*args, **kwargs)
+        if num_losses[0] in nan_steps:
+            loss = loss * float("nan")
+        num_losses[0] += 1
+        return loss, nan_share
+
+    def recording_schedule(*args, **kwargs):
+        schedulers.append(get_cosine_schedule_with_warmup(*args, **kwargs))
+        return schedulers[-1]
+
+    def record_learning_rate(optimizer, args, kwargs):
+        learning_rates.append(optimizer.param_groups[0]["lr"])
+
+    monkeypatch.setattr(train_module, "compute_loss", loss_with_nan_steps)
+    monkeypatch.setattr(
+        train_module, "get_cosine_schedule_with_warmup", recording_schedule
+    )
+    handle = register_optimizer_step_post_hook(record_learning_rate)
+    try:
+        yield learning_rates, schedulers
+    finally:
+        handle.remove()
+
+
+def _scheduler_warnings(recwarn):
+    """The warnings of PyTorch about the order of scheduler and optimizer steps."""
+    return [w for w in recwarn if "lr_scheduler.step()" in str(w.message)]
+
+
+def test_learning_rate_follows_the_schedule_at_each_update(monkeypatch):
+    c = replace(_config(epochs=4, warmup_epochs=2, num_workers=0), steps_per_epoch=5)
+    with _record_schedule(monkeypatch) as (learning_rates, schedulers):
+        train(c, device="cpu", reusable_config=False)
+
+    lr = c.optimizer.lr
+    # 10 updates of warmup and 20 updates in all
+    expected = [lr * _schedule(update, 10, 20) for update in range(20)]
+    assert learning_rates == pytest.approx(expected, rel=1e-12, abs=0.0)
+    assert len(set(learning_rates[:5])) == 5  # it changes within the first epoch
+    assert learning_rates[10] == lr  # the peak, right after the warmup
+    assert max(learning_rates[:10] + learning_rates[11:]) < lr
+    assert schedulers[0].last_epoch == 20
+
+
+def test_schedule_counts_updates_with_gradient_accumulation(monkeypatch):
+    c = replace(
+        _config(epochs=3, warmup_epochs=1, num_workers=0, aggregate_k_gradients=2),
+        steps_per_epoch=4,
+    )
+    with _record_schedule(monkeypatch) as (learning_rates, schedulers):
+        train(c, device="cpu", reusable_config=False)
+
+    # An epoch of 4 steps has 2 updates: 2 updates of warmup and 6 in all.
+    expected = [c.optimizer.lr * _schedule(update, 2, 6) for update in range(6)]
+    assert learning_rates == pytest.approx(expected, rel=1e-12, abs=0.0)
+    assert learning_rates[2] == c.optimizer.lr
+    assert schedulers[0].last_epoch == 6
+
+
+@pytest.mark.parametrize("mixed_precision", [False, True])
+def test_skipped_updates_do_not_advance_the_schedule(
+    monkeypatch, recwarn, mixed_precision
+):
+    """The schedule counts the updates that were taken.
+
+    The first update is skipped too: a scheduler step before the first
+    optimizer step would make PyTorch warn.
+    """
+    if mixed_precision:  # a scaler that is enabled on the CPU
+        monkeypatch.setattr(train_module, "GradScaler", partial(GradScaler, "cpu"))
+    c = replace(
+        _config(epochs=2, warmup_epochs=1, num_workers=0),
+        steps_per_epoch=3,
+        train_mixed_precision=mixed_precision,
+    )
+    with _record_schedule(monkeypatch, nan_steps={0, 2, 3}) as (
+        learning_rates,
+        schedulers,
+    ):
+        train(c, device="cpu", reusable_config=False)
+
+    # The steps 1, 4 and 5 are taken, at the first three rates of the schedule.
+    expected = [c.optimizer.lr * _schedule(update, 3, 6) for update in range(3)]
+    assert learning_rates == pytest.approx(expected, rel=1e-12, abs=0.0)
+    assert schedulers[0].last_epoch == 3
+    assert not _scheduler_warnings(recwarn)
+
+
+# The step with a NaN loss is before the stop for the checkpoint with the state
+# of the scheduler. A checkpoint without it holds no count of skipped updates.
+@pytest.mark.parametrize(
+    "scheduler_state, nan_steps", [(True, {1}), (False, {4})], ids=["state", "no state"]
+)
+def test_resume_continues_the_schedule(
+    monkeypatch, tmp_path, recwarn, scheduler_state, nan_steps
+):
+    """A resumed run takes its updates at the learning rates of a run without a stop."""
+
+    def config(name):
+        path = str(tmp_path / name)
+        return replace(
+            _config(
+                epochs=3,
+                warmup_epochs=1,
+                num_workers=0,
+                train_state_dict_save_path=path,
+                train_state_dict_load_path=path,
+            ),
+            steps_per_epoch=3,
+        )
+
+    with _record_schedule(monkeypatch, nan_steps) as (
+        expected_rates,
+        expected_schedulers,
+    ):
+        train(config("whole.pt"), device="cpu", reusable_config=False)
+
+    c = config("stopped.pt")
+    path = c.train_state_dict_save_path
+    run_epoch = train_module.train_or_evaluate_epoch
+
+    def stop_at_epoch_2(*args, epoch, **kwargs):  # as if the job ended there
+        if epoch == 2:
+            raise KeyboardInterrupt
+        return run_epoch(*args, epoch=epoch, **kwargs)
+
+    with _record_schedule(monkeypatch, nan_steps) as (learning_rates, schedulers):
+        monkeypatch.setattr(train_module, "train_or_evaluate_epoch", stop_at_epoch_2)
+        train(c, device="cpu", reusable_config=False)
+        monkeypatch.setattr(train_module, "train_or_evaluate_epoch", run_epoch)
+        checkpoint = torch.load(path, weights_only=False)
+        assert "scheduler_state_dict" in checkpoint
+        if not scheduler_state:  # as a checkpoint of a run that stepped per epoch
+            del checkpoint["scheduler_state_dict"]
+            torch.save(checkpoint, path)
+        _resume(c)
+
+    lr = c.optimizer.lr
+    # 8 of the 9 updates are taken: 3 updates of warmup and 9 in all.
+    expected = [lr * _schedule(update, 3, 9) for update in range(8)]
+    assert expected_rates == pytest.approx(expected, rel=1e-12, abs=0.0)
+    assert learning_rates == expected_rates
+    assert schedulers[1].state_dict() == expected_schedulers[0].state_dict()
+    assert not _scheduler_warnings(recwarn)
+
+
+def test_checkpoint_without_scheduler_state_moves_the_scheduler(
+    monkeypatch, tmp_path, recwarn
+):
+    """Without a stored state, the scheduler starts at the first update of the
+    next epoch, and it does not step through the updates before it."""
+    c = replace(
+        _config(epochs=4, warmup_epochs=1, aggregate_k_gradients=2),
+        steps_per_epoch=1000,
+    )
+    path = str(tmp_path / "checkpoint.pt")
+
+    def model_and_optimizer():
+        model = c.model.create_model()
+        return model, c.optimizer.create_optimizer(model.parameters())
+
+    def schedule(optimizer):  # an epoch has 500 updates
+        return get_cosine_schedule_with_warmup(optimizer, 500, 2000)
+
+    # No scheduler has set initial_lr in the parameter groups of this optimizer.
+    save_checkpoint(*model_and_optimizer(), path, epoch=2, config=c)
+    assert "scheduler_state_dict" not in torch.load(path, weights_only=False)
+
+    model, optimizer = model_and_optimizer()
+    scheduler = schedule(optimizer)
+    num_scheduler_steps = [0]
+    scheduler_step = LRScheduler.step
+
+    def counting_step(self, *args, **kwargs):
+        num_scheduler_steps[0] += 1
+        return scheduler_step(self, *args, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(LRScheduler, "step", counting_step)
+        start_epoch = load_checkpoint(
+            model,
+            optimizer,
+            scheduler,
+            path,
+            "cpu",
+            load_function=partial(torch.load, weights_only=False),
+        )
+
+    assert start_epoch == 3
+    assert num_scheduler_steps[0] <= 1  # the step of a scheduler's constructor
+    assert scheduler.last_epoch == 1000
+    assert optimizer.param_groups[0]["lr"] == pytest.approx(
+        c.optimizer.lr * _schedule(1000, 500, 2000), rel=1e-12
+    )
+
+    # The state is that of a scheduler that stepped through the two epochs.
+    _, stepped_optimizer = model_and_optimizer()
+    stepped_scheduler = schedule(stepped_optimizer)
+    for _ in range(1000):
+        stepped_optimizer.step()
+        stepped_scheduler.step()
+    assert scheduler.state_dict() == stepped_scheduler.state_dict()
+    assert optimizer.param_groups[0]["lr"] == stepped_optimizer.param_groups[0]["lr"]
+
+    optimizer.step()
+    scheduler.step()
+    assert not _scheduler_warnings(recwarn)
+
+
+class _RecordingWriter:
+    """Stand-in for the SummaryWriter that keeps the scalars by tag and step."""
+
+    def __init__(self):
+        self.scalars = {}
+
+    def add_scalar(self, tag, value, step):
+        self.scalars.setdefault(tag, {})[step] = value
+
+    def close(self):
+        pass
+
+
+@pytest.mark.parametrize("aggregate_k_gradients", [1, 2])
+def test_logged_learning_rates_are_those_of_the_updates(
+    monkeypatch, capsys, aggregate_k_gradients
+):
+    """Each logged learning rate is the one of the update of its step or epoch,
+    not the one that the scheduler has set for the next update.
+
+    Without gradient accumulation, each logged step ends with an update.
+    """
+    writers = []
+
+    def recording_writer(path):
+        writers.append(_RecordingWriter())
+        return writers[-1]
+
+    monkeypatch.setattr(train_module, "SummaryWriter", recording_writer)
+    c = replace(
+        _config(
+            epochs=2,
+            warmup_epochs=1,
+            num_workers=0,
+            aggregate_k_gradients=aggregate_k_gradients,
+            tensorboard_path="unused",
+        ),
+        steps_per_epoch=12,
+        verbose=True,
+    )
+    train(c, device="cpu", reusable_config=False)
+
+    updates_per_epoch = 12 // aggregate_k_gradients
+
+    def rate(step):  # of the update that the step belongs to
+        update = step // aggregate_k_gradients
+        return c.optimizer.lr * _schedule(
+            update, updates_per_epoch, 2 * updates_per_epoch
+        )
+
+    (writer,) = writers
+    # The steps 0 and 10 of each epoch are logged.
+    assert writer.scalars["step/learning_rate"] == pytest.approx(
+        {step: rate(step) for step in (0, 10, 12, 22)}, rel=1e-12, abs=0.0
+    )
+    # An epoch shows its last update, so the last epoch does not show 0.
+    epoch_rates = writer.scalars["epoch/learning_rate"]
+    assert epoch_rates == pytest.approx({1: rate(11), 2: rate(23)}, rel=1e-12)
+    assert epoch_rates[2] > 0
+    out = capsys.readouterr().out
+    assert all(f"| lr {epoch_rates[epoch]} " in out for epoch in (1, 2))
+
+
+@pytest.mark.parametrize(
+    "changes, message",
+    [
+        ({"aggregate_k_gradients": 0}, "aggregate_k_gradients must be at least 1"),
+        ({"warmup_epochs": -1}, "warmup_epochs must not be negative"),
+        ({"aggregate_k_gradients": 3}, "must divide the number of steps per epoch"),
+    ],
+)
+def test_train_rejects_invalid_update_settings(changes, message):
+    c = replace(_config(epochs=1, num_workers=0), **changes)
+    with pytest.raises(ValueError, match=message):
+        train(c, device="cpu", reusable_config=False)
 
 
 def test_checkpoint_keeps_the_loss_scale(tmp_path):

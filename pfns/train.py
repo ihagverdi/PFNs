@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import torch
 from torch import nn
 from torch.amp import autocast, GradScaler
+from torch.optim.lr_scheduler import LambdaLR, LRScheduler
 from torch.utils.tensorboard import SummaryWriter
 from tqdm import tqdm
 
@@ -222,6 +223,20 @@ def train(
     else:
         raise ValueError("main_config.optimizer must have a 'create_optimizer' method")
 
+    if c.aggregate_k_gradients < 1:
+        raise ValueError(
+            f"aggregate_k_gradients must be at least 1, got {c.aggregate_k_gradients}."
+        )
+    if c.warmup_epochs < 0:
+        raise ValueError(f"warmup_epochs must not be negative, got {c.warmup_epochs}.")
+    if len(data_loader) % c.aggregate_k_gradients != 0:
+        raise ValueError(
+            f"aggregate_k_gradients ({c.aggregate_k_gradients}) must divide the "
+            f"number of steps per epoch ({len(data_loader)})."
+        )
+    # One optimizer update takes aggregate_k_gradients steps.
+    updates_per_epoch = len(data_loader) // c.aggregate_k_gradients
+
     # Resolve scheduler string to function
     if c.scheduler == "cosine_decay":
         scheduler_fn = get_cosine_schedule_with_warmup
@@ -232,10 +247,12 @@ def train(
     if scheduler_fn is None:
         scheduler = None
     else:
-        scheduler = scheduler_fn(  # todo move warmup epochs into scheduler args, ideally as steps instead!?
+        # The scheduler steps once per optimizer update, so it gets its warmup
+        # and its length in updates.
+        scheduler = scheduler_fn(
             optimizer,
-            c.warmup_epochs,
-            c.epochs if c.epochs is not None else 100,
+            c.warmup_epochs * updates_per_epoch,
+            c.epochs * updates_per_epoch,
         )
 
     start_epoch = 1  # Default start epoch
@@ -302,6 +319,7 @@ def train(
                     training=True,
                     writer=writer,
                     epoch=epoch,
+                    scheduler=scheduler,
                 )
                 total_loss = epoch_result.loss
                 data_loader.importance_sampling_infos = (
@@ -344,11 +362,8 @@ def train(
             else:
                 max_gpu_mem_gb = None
                 gpu_utilization = None
-            current_lr = (
-                scheduler.get_last_lr()[0]
-                if scheduler is not None
-                else optimizer.param_groups[0]["lr"]
-            )
+            # The learning rate of the last update of the epoch.
+            current_lr = epoch_result.learning_rate
 
             if c.verbose:
                 print("-" * 89)
@@ -402,9 +417,6 @@ def train(
                 ):
                     writer.add_scalar("epoch/val_loss", val_epoch_result.loss, epoch)
 
-            if scheduler is not None:
-                scheduler.step()
-
             # Save model state dict after each epoch if path is provided (on rank 0)
             if c.train_state_dict_save_path is not None and rank == 0:
                 save_checkpoint(
@@ -415,6 +427,7 @@ def train(
                     config=c,
                     save_function=save_object_function,
                     scaler=scaler,
+                    scheduler=scheduler,
                 )
 
     except KeyboardInterrupt:
@@ -453,14 +466,19 @@ def train_or_evaluate_epoch(
     training: bool = True,
     writer: SummaryWriter | None = None,
     epoch: int = 1,
+    scheduler: LRScheduler | None = None,
 ):
     """
     Train or evaluate one epoch.
+
+    In training, the scheduler steps once after each optimizer update that was
+    taken. An update that was skipped for an inf or NaN gradient does not step it.
     """
     if training:
         assert optimizer is not None, "Optimizer must be provided for training"
     else:
         assert scaler is None, "Scaler must be None for evaluation"
+        assert scheduler is None, "Scheduler must be None for evaluation"
 
     set_model_to(model, optimizer, "train" if training else "eval")
 
@@ -483,9 +501,15 @@ def train_or_evaluate_epoch(
         else None
     )
 
+    step_lr = None
     for batch_index, batch in enumerate(dl):
         batch: prior.Batch = batch  # for IDE support
         # batch.x.shape == (batch_size, seq_len, num_features)
+
+        if training:
+            # The learning rate of the update that this step belongs to. It is
+            # read before scheduler.step() sets the rate of the next update.
+            step_lr = optimizer.param_groups[0]["lr"]
 
         if x_only_mode:
             targets = batch.target.to(device)
@@ -608,15 +632,20 @@ def train_or_evaluate_epoch(
                             scaler.update()
                             # The scaler lowers its scale only after a step that
                             # it skipped for an inf or NaN gradient.
-                            if scaler.get_scale() < scale:
-                                metrics.skipped_steps += 1
-                        elif torch.isfinite(grad_norm):
-                            optimizer.step()
+                            step_taken = scaler.get_scale() >= scale
                         else:
                             # An inf or NaN gradient would make the weights NaN.
                             # The GradScaler skips such steps in the same way.
-                            metrics.skipped_steps += 1
+                            step_taken = bool(torch.isfinite(grad_norm))
+                            if step_taken:
+                                optimizer.step()
                         optimizer.zero_grad()
+                        if not step_taken:
+                            metrics.skipped_steps += 1
+                        elif scheduler is not None:
+                            # The schedule counts the updates that were taken, so
+                            # a skipped update uses up no part of the warmup.
+                            scheduler.step()
 
                 step_time = time.time() - before_forward
 
@@ -650,10 +679,11 @@ def train_or_evaluate_epoch(
             writer.add_scalar("step/data_time", time_to_get_batch, global_step)
             writer.add_scalar("step/step_time", step_time, global_step)
             writer.add_scalar("step/mean_loss", mean_loss, global_step)
+            writer.add_scalar("step/learning_rate", step_lr, global_step)
 
         before_get_batch = time.time()
 
-    return metrics.get_epoch_result(importance_sampling_infos)
+    return metrics.get_epoch_result(importance_sampling_infos, learning_rate=step_lr)
 
 
 def compute_loss(
@@ -806,6 +836,12 @@ def load_checkpoint(
     scaler: GradScaler | None = None,
     config: MainConfig | None = None,  # if given, checked against the stored config
 ):
+    """Load the training state and return the epoch at which training goes on.
+
+    The scheduler gets the state that the checkpoint stores for it. A checkpoint
+    without this state is from a run that stepped the scheduler once per epoch;
+    the scheduler is then moved to the first update of the next epoch.
+    """
     print(f"Loading checkpoint from {train_state_dict_load_path}")
     if load_function is None:
         load_function = torch.load
@@ -823,10 +859,18 @@ def load_checkpoint(
                 scaler.load_state_dict(checkpoint["scaler_state_dict"])
             start_epoch = checkpoint["epoch"] + 1
             print(f"Resuming from epoch {start_epoch}")
-            # Fast-forward the scheduler to the correct epoch
             if scheduler is not None:
-                for _ in range(start_epoch - 1):
-                    scheduler.step()
+                if "scheduler_state_dict" in checkpoint:
+                    scheduler.load_state_dict(checkpoint["scheduler_state_dict"])
+                else:
+                    if config is None:
+                        config = MainConfig.from_dict(deepcopy(checkpoint["config"]))
+                    updates_per_epoch = (
+                        config.steps_per_epoch // config.aggregate_k_gradients
+                    )
+                    move_scheduler(
+                        scheduler, optimizer, checkpoint["epoch"] * updates_per_epoch
+                    )
             return start_epoch
         else:
             raise ValueError(
@@ -835,6 +879,23 @@ def load_checkpoint(
     except Exception as e:
         print(f"Error loading checkpoint: {e}")
         raise e
+
+
+def move_scheduler(
+    scheduler: LambdaLR, optimizer: torch.optim.Optimizer, num_updates: int
+) -> None:
+    """Put scheduler into the state that it has after num_updates optimizer updates.
+
+    This sets the learning rate of optimizer and does not step through the updates.
+    """
+    for group, base_lr in zip(optimizer.param_groups, scheduler.base_lrs):
+        group.setdefault("initial_lr", base_lr)
+    # The constructor takes one step, from last_epoch to num_updates.
+    moved = LambdaLR(optimizer, scheduler.lr_lambdas, last_epoch=num_updates - 1)
+    state = moved.state_dict()
+    # The step of the constructor and one step per update.
+    state["_step_count"] = num_updates + 1
+    scheduler.load_state_dict(state)
 
 
 def load_config(train_state_dict_load_path, load_function: tp.Callable | None = None):
@@ -852,6 +913,7 @@ def save_checkpoint(
     config: MainConfig,
     save_function: tp.Callable | None = None,
     scaler: GradScaler | None = None,
+    scheduler: LRScheduler | None = None,
 ):
     """Save the training state to train_state_dict_save_path.
 
@@ -877,6 +939,9 @@ def save_checkpoint(
         }
         if scaler is not None:
             checkpoint["scaler_state_dict"] = scaler.state_dict()
+        if scheduler is not None:
+            # The number of updates that were taken, which fixes the learning rate.
+            checkpoint["scheduler_state_dict"] = scheduler.state_dict()
         if save_function is None:
             save_atomically(checkpoint, train_state_dict_save_path)
         else:
