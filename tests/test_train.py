@@ -20,6 +20,7 @@ from pfns.train import compute_loss, load_checkpoint, MainConfig, save_checkpoin
 from pfns.utils import torch_nanmean
 from torch import nn
 from torch.amp import GradScaler
+from torch.optim.optimizer import register_optimizer_step_post_hook
 
 
 def _get_batch(batch_size, seq_len, num_features, single_eval_pos, **kwargs):
@@ -256,6 +257,100 @@ def test_steps_with_nan_gradients_are_skipped(monkeypatch, capsys):
     for name, value in model.named_parameters():
         assert torch.equal(value, initial[name]), name
     assert "| skipped steps 2 " in capsys.readouterr().out
+
+
+# Two epochs of three steps; the steps 1, 2 and 5, counted over both epochs, have
+# a NaN loss.
+_NAN_STEPS = {1, 2, 5}
+_SKIPPED_STEPS_PER_EPOCH = [2, 1]
+
+
+def _train_with_nan_steps(monkeypatch, make_scaler):
+    """Train with mixed precision and the scaler of make_scaler.
+
+    Returns the scalers that train() created, the result of each epoch, the
+    number of optimizer steps that were taken and the trained model.
+    """
+    scalers = []
+
+    def recording_scaler():
+        scalers.append(make_scaler())
+        return scalers[-1]
+
+    num_losses = [0]
+
+    def loss_with_nan_steps(*args, **kwargs):
+        loss, nan_share = compute_loss(*args, **kwargs)
+        if num_losses[0] in _NAN_STEPS:
+            loss = loss * float("nan")
+        num_losses[0] += 1
+        return loss, nan_share
+
+    epoch_results = []
+    train_epoch = train_module.train_or_evaluate_epoch
+
+    def recording_epoch(*args, **kwargs):
+        epoch_results.append(train_epoch(*args, **kwargs))
+        return epoch_results[-1]
+
+    num_optimizer_steps = [0]
+
+    def count_optimizer_step(optimizer, args, kwargs):
+        num_optimizer_steps[0] += 1
+
+    monkeypatch.setattr(train_module, "GradScaler", recording_scaler)
+    monkeypatch.setattr(train_module, "compute_loss", loss_with_nan_steps)
+    monkeypatch.setattr(train_module, "train_or_evaluate_epoch", recording_epoch)
+    c = replace(
+        _config(epochs=2, num_workers=0), steps_per_epoch=3, train_mixed_precision=True
+    )
+    handle = register_optimizer_step_post_hook(count_optimizer_step)
+    try:
+        model = train(c, device="cpu", reusable_config=False)["model"]
+    finally:
+        handle.remove()
+    assert num_losses[0] == 6
+    return scalers, epoch_results, num_optimizer_steps[0], model
+
+
+@pytest.mark.parametrize("growth_interval", [1, 2000])
+def test_steps_skipped_by_the_grad_scaler_are_counted(monkeypatch, growth_interval):
+    """Each step that the GradScaler skips counts as skipped, and no other step.
+
+    With growth_interval 1 the scale grows after every step that the scaler
+    takes; with 2000 it stays the same.
+    """
+    scalers, epoch_results, num_optimizer_steps, model = _train_with_nan_steps(
+        monkeypatch, partial(GradScaler, "cpu", growth_interval=growth_interval)
+    )
+
+    assert len(scalers) == 1 and scalers[0].is_enabled()
+    assert [r.skipped_steps for r in epoch_results] == _SKIPPED_STEPS_PER_EPOCH
+    assert num_optimizer_steps == 6 - len(_NAN_STEPS)
+    for name, value in model.named_parameters():
+        assert torch.isfinite(value).all(), name
+
+
+def test_steps_with_nan_gradients_are_skipped_with_a_disabled_grad_scaler(
+    monkeypatch,
+):
+    """Without CUDA, GradScaler() disables itself and would take every step."""
+
+    def scaler_without_cuda():
+        with monkeypatch.context() as m:
+            m.setattr(torch.cuda, "is_available", lambda: False)
+            with pytest.warns(UserWarning, match="CUDA is not available"):
+                return GradScaler()
+
+    scalers, epoch_results, num_optimizer_steps, model = _train_with_nan_steps(
+        monkeypatch, scaler_without_cuda
+    )
+
+    assert len(scalers) == 1 and not scalers[0].is_enabled()
+    assert [r.skipped_steps for r in epoch_results] == _SKIPPED_STEPS_PER_EPOCH
+    assert num_optimizer_steps == 6 - len(_NAN_STEPS)
+    for name, value in model.named_parameters():
+        assert torch.isfinite(value).all(), name
 
 
 @dataclass(frozen=True)
