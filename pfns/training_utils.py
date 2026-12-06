@@ -13,6 +13,8 @@ class EpochResult(tp.NamedTuple):
     ignore_share: float  # share of ignored values (-100)
     importance_sampling_infos: list  # gradient magnitude info
     skipped_steps: int = 0  # optimizer steps skipped for an inf or NaN gradient
+    # learning rate of the last update of the epoch, None for an evaluation
+    learning_rate: tp.Optional[float] = None
 
 
 @dataclass
@@ -44,7 +46,11 @@ class Metrics:
         self.step_time += step_time
         self.time_to_get_batch += time_to_get_batch
 
-    def get_epoch_result(self, importance_sampling_infos: list[tuple]):
+    def get_epoch_result(
+        self,
+        importance_sampling_infos: list[tuple],
+        learning_rate: tp.Optional[float] = None,
+    ):
         return EpochResult(
             loss=self.total_loss / self.steps_per_epoch,
             data_time=self.time_to_get_batch / self.steps_per_epoch,
@@ -54,6 +60,7 @@ class Metrics:
             ignore_share=self.ignore_steps.cpu().item() / self.steps_per_epoch,
             importance_sampling_infos=importance_sampling_infos,
             skipped_steps=self.skipped_steps,
+            learning_rate=learning_rate,
         )
 
 
