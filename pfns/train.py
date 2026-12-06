@@ -601,8 +601,13 @@ def train_or_evaluate_epoch(
 
                     if training:
                         if scaler:
+                            scale = scaler.get_scale()
                             scaler.step(optimizer)
                             scaler.update()
+                            # The scaler lowers its scale only after a step that
+                            # it skipped for an inf or NaN gradient.
+                            if scaler.get_scale() < scale:
+                                metrics.skipped_steps += 1
                         elif torch.isfinite(grad_norm):
                             optimizer.step()
                         else:
